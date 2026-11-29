@@ -4,7 +4,10 @@ import {
   signInWithEmailAndPassword,
   signOut,
   sendPasswordResetEmail,
-  onAuthStateChanged
+  onAuthStateChanged,
+  deleteUser,
+  EmailAuthProvider,
+  reauthenticateWithCredential
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
   doc,
@@ -13,7 +16,10 @@ import {
   updateDoc,
   deleteDoc,
   collection,
+  getDocs,
   onSnapshot,
+  query,
+  where,
   runTransaction,
   deleteField,
   writeBatch,
@@ -25,7 +31,9 @@ import {
 import {
   ref,
   uploadString,
-  getDownloadURL
+  uploadBytes,
+  getDownloadURL,
+  deleteObject
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-storage.js";
 
 (() => {
@@ -590,10 +598,26 @@ import {
     conversations: [],
     notifications: [],
     pointsLedger: [],
+    projectDeletionClaims: [],
+    adminProjectDeletionClaims: [],
     suggestions: [],
     suggestionsLoaded: false,
-    suggestionsError: ""
+    suggestionsError: "",
+    teacherProfile: null,
+    teacherPosts: [],
+    teacherFeedbackRequests: []
   };
+
+  const projectVersionSelections = new Map();
+  const suggestionPreviewLoadedCollections = new Set();
+  let activePortal = null;
+  let studentRealtimeUnsubscribers = [];
+  let teacherRealtimeUnsubscribers = [];
+  let teacherFeedbackUnsubscribe = null;
+  let activeTeacherItem = null;
+  let activeTeacherTab = "resources";
+  let pendingRegistrationSetup = null;
+  let pendingProjectDeletionId = "";
 
   const SUGGESTION_MANAGER_IDS = new Set([
     "hlluZulYb9floOaHfJnJwJtFRd73",
@@ -604,6 +628,10 @@ import {
 
   function isSuggestionManager() {
     return SUGGESTION_MANAGER_IDS.has(state.currentUserId);
+  }
+
+  function isTeacherPortalUser() {
+    return isSuggestionManager() || state.currentUserProfile?.role === "teacher";
   }
 
   // =========================================================================
@@ -695,12 +723,11 @@ import {
     }
   }
 
-  let listenersStarted = false;
   let suggestionsUnsubscribe = null;
 
   function syncSuggestionAccess() {
     const navButton = document.getElementById("nav-suggestions");
-    const canManageSuggestions = isSuggestionManager();
+    const canManageSuggestions = isSuggestionManager() && activePortal === "student";
     navButton?.classList.toggle("hidden", !canManageSuggestions);
 
     if (!canManageSuggestions) {
@@ -726,55 +753,432 @@ import {
         state.suggestionsLoaded = true;
         state.suggestionsError = "";
         if (ui.route === "suggestions") renderSuggestionsView();
+        markSuggestionPreviewCollectionLoaded("suggestions");
       },
       (error) => {
         console.error("No s'han pogut carregar els suggeriments:", error);
         state.suggestionsLoaded = true;
         state.suggestionsError = "No s'han pogut carregar els suggeriments. Torna-ho a provar més tard.";
         if (ui.route === "suggestions") renderSuggestionsView();
+        markSuggestionPreviewCollectionLoaded("suggestions");
       }
     );
   }
 
   function startRealtimeSync() {
-    if (listenersStarted) return;
-    listenersStarted = true;
+    if (activePortal !== "student" || studentRealtimeUnsubscribers.length) return;
 
-    onSnapshot(collection(db, "students"), (snap) => {
+    studentRealtimeUnsubscribers.push(onSnapshot(collection(db, "students"), (snap) => {
+      if (activePortal !== "student") return;
       state.students = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       refreshCurrentRoute();
-    });
-    onSnapshot(collection(db, "projects"), (snap) => {
+      markSuggestionPreviewCollectionLoaded("students");
+    }));
+    studentRealtimeUnsubscribers.push(onSnapshot(collection(db, "projects"), (snap) => {
+      if (activePortal !== "student") return;
       state.projects = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       state.projectsLoaded = true;
       populateDynamicFilterOptions();
       refreshCurrentRoute();
-    });
-    onSnapshot(collection(db, "comments"), (snap) => {
+      if (!document.getElementById("modal-settings")?.classList.contains("hidden")) {
+        renderProjectDeletionSettings();
+      }
+      markSuggestionPreviewCollectionLoaded("projects");
+    }));
+    studentRealtimeUnsubscribers.push(onSnapshot(collection(db, "comments"), (snap) => {
+      if (activePortal !== "student") return;
       state.comments = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       refreshCurrentRoute();
-    });
-    onSnapshot(collection(db, "positions"), (snap) => {
+      markSuggestionPreviewCollectionLoaded("comments");
+    }));
+    studentRealtimeUnsubscribers.push(onSnapshot(collection(db, "positions"), (snap) => {
+      if (activePortal !== "student") return;
       state.positions = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       refreshCurrentRoute();
-    });
-    onSnapshot(collection(db, "conversations"), (snap) => {
+      markSuggestionPreviewCollectionLoaded("positions");
+    }));
+    studentRealtimeUnsubscribers.push(onSnapshot(
+      query(collection(db, "conversations"), where("participantIds", "array-contains", state.currentUserId)),
+      (snap) => {
+      if (activePortal !== "student") return;
       state.conversations = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       updateHeaderChrome();
       if (ui.route === "messages") refreshMessagesView();
-    });
-    onSnapshot(collection(db, "notifications"), (snap) => {
+      markSuggestionPreviewCollectionLoaded("conversations");
+    }));
+    studentRealtimeUnsubscribers.push(onSnapshot(
+      query(collection(db, "notifications"), where("userId", "==", state.currentUserId)),
+      (snap) => {
+      if (activePortal !== "student") return;
       state.notifications = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       updateHeaderChrome();
       const chatMainPane = document.getElementById("chat-main-pane");
       if (ui.route === "messages" && ui.activeConversationId && chatMainPane?.getClientRects().length) {
         void markMessageNotificationsAsRead(ui.activeConversationId, state.currentUserId);
       }
-    });
-    onSnapshot(collection(db, "pointsLedger"), (snap) => {
+      markSuggestionPreviewCollectionLoaded("notifications");
+    }));
+    studentRealtimeUnsubscribers.push(onSnapshot(
+      query(collection(db, "projectDeletionClaims"), where("claimantId", "==", state.currentUserId)),
+      (snap) => {
+        if (activePortal !== "student") return;
+        state.projectDeletionClaims = snap.docs.map((claim) => ({ id: claim.id, ...claim.data() }));
+        if (!document.getElementById("modal-settings")?.classList.contains("hidden")) {
+          renderProjectDeletionSettings();
+        }
+      },
+      (error) => {
+        console.error("No s'han pogut carregar les reclamacions de projectes:", error);
+        showToast("No s'han pogut carregar les reclamacions.");
+      }
+    ));
+    if (isSuggestionManager()) {
+      studentRealtimeUnsubscribers.push(onSnapshot(
+        query(collection(db, "projectDeletionClaims"), where("status", "==", "pending")),
+        (snap) => {
+          if (activePortal !== "student") return;
+          state.adminProjectDeletionClaims = snap.docs.map((claim) => ({ id: claim.id, ...claim.data() }));
+          if (!document.getElementById("modal-settings")?.classList.contains("hidden")) {
+            renderProjectDeletionSettings();
+          }
+        },
+        (error) => {
+          console.error("No s'han pogut carregar les reclamacions rebudes:", error);
+          showToast("No s'han pogut carregar les reclamacions rebudes.");
+        }
+      ));
+    }
+    studentRealtimeUnsubscribers.push(onSnapshot(collection(db, "pointsLedger"), (snap) => {
+      if (activePortal !== "student") return;
       state.pointsLedger = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       if (ui.route === "leaderboard") renderLeaderboardView();
+      markSuggestionPreviewCollectionLoaded("pointsLedger");
+    }));
+  }
+
+  function stopStudentRealtimeSync() {
+    studentRealtimeUnsubscribers.forEach((unsubscribe) => unsubscribe());
+    studentRealtimeUnsubscribers = [];
+    suggestionsUnsubscribe?.();
+    suggestionsUnsubscribe = null;
+    state.students = [];
+    state.projects = [];
+    state.projectsLoaded = false;
+    state.comments = [];
+    state.positions = [];
+    state.conversations = [];
+    state.notifications = [];
+    state.pointsLedger = [];
+    state.projectDeletionClaims = [];
+    state.adminProjectDeletionClaims = [];
+    state.suggestions = [];
+    state.suggestionsLoaded = false;
+    state.suggestionsError = "";
+    document.getElementById("nav-suggestions")?.classList.add("hidden");
+  }
+
+  function startTeacherRealtimeSync() {
+    if (activePortal !== "teacher" || teacherRealtimeUnsubscribers.length) return;
+    teacherRealtimeUnsubscribers.push(onSnapshot(
+      collection(db, "teacherPosts"),
+      (snapshot) => {
+        if (activePortal !== "teacher") return;
+        state.teacherPosts = snapshot.docs.map((postDoc) => ({ id: postDoc.id, ...postDoc.data() }));
+        renderTeacherPortal();
+      },
+      (error) => {
+        console.error("No s'han pogut carregar els materials docents:", error);
+        showToast("No s'han pogut carregar els materials docents.");
+      }
+    ));
+    teacherRealtimeUnsubscribers.push(onSnapshot(
+      collection(db, "teacherFeedbackRequests"),
+      (snapshot) => {
+        if (activePortal !== "teacher") return;
+        state.teacherFeedbackRequests = snapshot.docs.map((requestDoc) => ({
+          id: requestDoc.id,
+          ...requestDoc.data()
+        }));
+        renderTeacherPortal();
+      },
+      (error) => {
+        console.error("No s'han pogut carregar les peticions de revisió:", error);
+        showToast("No s'han pogut carregar les peticions de revisió.");
+      }
+    ));
+  }
+
+  function stopTeacherRealtimeSync() {
+    teacherRealtimeUnsubscribers.forEach((unsubscribe) => unsubscribe());
+    teacherRealtimeUnsubscribers = [];
+    teacherFeedbackUnsubscribe?.();
+    teacherFeedbackUnsubscribe = null;
+    activeTeacherItem = null;
+    ["modal-teacher-post", "modal-teacher-correction", "modal-teacher-detail"].forEach((modalId) => {
+      document.getElementById(modalId)?.classList.add("hidden");
     });
+    state.teacherPosts = [];
+    state.teacherFeedbackRequests = [];
+  }
+
+  function setTeacherPortalTab(tab) {
+    activeTeacherTab = tab === "corrections" ? "corrections" : "resources";
+    document.querySelectorAll("[data-teacher-tab]").forEach((button) => {
+      const isActive = button.dataset.teacherTab === activeTeacherTab;
+      button.classList.toggle("active", isActive);
+      button.setAttribute("aria-selected", String(isActive));
+    });
+    document.getElementById("teacher-resources-section")?.classList.toggle(
+      "hidden",
+      activeTeacherTab !== "resources"
+    );
+    document.getElementById("teacher-corrections-section")?.classList.toggle(
+      "hidden",
+      activeTeacherTab !== "corrections"
+    );
+  }
+
+  function formatTeacherDate(value) {
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) return "";
+    return new Intl.DateTimeFormat("ca-ES", { dateStyle: "medium" }).format(date);
+  }
+
+  function renderTeacherContentCard(item, type) {
+    const label = type === "correction"
+      ? "Revisió de correcció"
+      : item.kind === "class"
+        ? "Classe preparada"
+        : "Briefing de projecte";
+    const title = type === "correction" ? item.projectTitle : item.title;
+    const summary = type === "correction" ? item.question : item.summary;
+    const subjectLine = [item.subject, item.course].filter(Boolean).join(" · ");
+    return `
+      <article class="teacher-content-card">
+        <div class="teacher-content-meta">
+          <span class="teacher-content-tag">${label}</span>
+          <time>${escapeHtml(formatTeacherDate(item.createdAt))}</time>
+        </div>
+        ${subjectLine ? `<p class="teacher-content-subject">${escapeHtml(subjectLine)}</p>` : ""}
+        <h2>${escapeHtml(title || "")}</h2>
+        <p class="teacher-content-summary">${escapeHtml(summary || "")}</p>
+        <p class="teacher-content-author">Compartit per ${escapeHtml(item.authorName || "Professor/a")}</p>
+        <button type="button" class="teacher-content-open" data-open-teacher-item="${escapeHtml(item.id)}" data-teacher-item-type="${type}">
+          Obrir i participar <span aria-hidden="true">→</span>
+        </button>
+      </article>
+    `;
+  }
+
+  function renderTeacherPortal() {
+    if (activePortal !== "teacher") return;
+    const posts = [...state.teacherPosts].sort((a, b) => Number(b.createdAt) - Number(a.createdAt));
+    const corrections = [...state.teacherFeedbackRequests].sort(
+      (a, b) => Number(b.createdAt) - Number(a.createdAt)
+    );
+    const postsFeed = document.getElementById("teacher-posts-feed");
+    const correctionsFeed = document.getElementById("teacher-corrections-feed");
+    if (postsFeed) {
+      postsFeed.innerHTML = posts.length
+        ? posts.map((post) => renderTeacherContentCard(post, "post")).join("")
+        : `<div class="teacher-empty-state"><h2>Encara no hi ha materials docents</h2><p>Comparteix un briefing o una classe preparada per iniciar l'intercanvi.</p></div>`;
+    }
+    if (correctionsFeed) {
+      correctionsFeed.innerHTML = corrections.length
+        ? corrections.map((request) => renderTeacherContentCard(request, "correction")).join("")
+        : `<div class="teacher-empty-state"><h2>Encara no hi ha peticions de revisió</h2><p>Demana una segona opinió sobre els criteris o l'enfocament d'una correcció.</p></div>`;
+    }
+    document.querySelectorAll("[data-open-teacher-item]").forEach((button) => {
+      button.addEventListener("click", () => {
+        openTeacherItem(button.dataset.teacherItemType, button.dataset.openTeacherItem);
+      });
+    });
+  }
+
+  function getTeacherItem(type, itemId) {
+    const items = type === "correction" ? state.teacherFeedbackRequests : state.teacherPosts;
+    return items.find((item) => item.id === itemId) || null;
+  }
+
+  function renderTeacherItemDetail(type, item) {
+    const isCorrection = type === "correction";
+    document.getElementById("teacher-detail-title").textContent =
+      isCorrection ? "Opinió sobre una correcció" : item.kind === "class" ? "Classe preparada" : "Briefing de projecte";
+    document.getElementById("teacher-detail-content").innerHTML = isCorrection
+      ? `
+        <p class="teacher-detail-byline">Compartit per ${escapeHtml(item.authorName || "Professor/a")}${item.course ? ` · ${escapeHtml(item.course)}` : ""}</p>
+        <h3>${escapeHtml(item.projectTitle || "")}</h3>
+        ${item.subject ? `<p class="teacher-detail-subject">${escapeHtml(item.subject)}</p>` : ""}
+        <section><h4>Briefing o encàrrec</h4><p>${userContentMarkup(item.brief || "")}</p></section>
+        <section><h4>Criteris de correcció</h4><p>${userContentMarkup(item.criteria || "")}</p></section>
+        <section><h4>Enfocament de la correcció</h4><p>${userContentMarkup(item.approach || "")}</p></section>
+        <section class="teacher-question-callout"><h4>Opinió que necessita</h4><p>${userContentMarkup(item.question || "")}</p></section>
+      `
+      : `
+        <p class="teacher-detail-byline">Compartit per ${escapeHtml(item.authorName || "Professor/a")}${item.course ? ` · ${escapeHtml(item.course)}` : ""}</p>
+        <h3>${escapeHtml(item.title || "")}</h3>
+        ${item.subject ? `<p class="teacher-detail-subject">${escapeHtml(item.subject)}</p>` : ""}
+        <section><h4>Resum</h4><p>${userContentMarkup(item.summary || "")}</p></section>
+        <section><h4>${item.kind === "class" ? "Preparació de la classe" : "Briefing del projecte"}</h4><p>${userContentMarkup(item.content || "")}</p></section>
+        ${item.feedbackQuestion ? `<section class="teacher-question-callout"><h4>En què vol retroacció</h4><p>${userContentMarkup(item.feedbackQuestion)}</p></section>` : ""}
+      `;
+  }
+
+  function renderTeacherFeedbackList(feedbackItems) {
+    const list = document.getElementById("teacher-feedback-list");
+    if (!list) return;
+    const feedback = feedbackItems
+      .map((feedbackDoc) => ({ id: feedbackDoc.id, ...feedbackDoc.data() }))
+      .sort((a, b) => Number(a.createdAt) - Number(b.createdAt));
+    list.innerHTML = feedback.length
+      ? feedback.map((item) => `
+          <article class="teacher-feedback-item">
+            <div><strong>${escapeHtml(item.authorName || "Professor/a")}</strong><time>${escapeHtml(formatTeacherDate(item.createdAt))}</time></div>
+            <p>${userContentMarkup(item.text || "")}</p>
+          </article>
+        `).join("")
+      : `<p class="teacher-feedback-empty">Encara no hi ha retroacció. Sigues la primera persona a compartir una idea.</p>`;
+  }
+
+  function openTeacherItem(type, itemId) {
+    if (activePortal !== "teacher") return;
+    const item = getTeacherItem(type, itemId);
+    if (!item) {
+      showToast("No s'ha trobat aquest contingut docent.");
+      return;
+    }
+    teacherFeedbackUnsubscribe?.();
+    activeTeacherItem = { type, id: itemId };
+    renderTeacherItemDetail(type, item);
+    renderTeacherFeedbackList([]);
+    document.getElementById("teacher-feedback-form").reset();
+    document.getElementById("teacher-feedback-error").classList.add("hidden");
+    const parentCollection = type === "correction" ? "teacherFeedbackRequests" : "teacherPosts";
+    teacherFeedbackUnsubscribe = onSnapshot(
+      collection(db, parentCollection, itemId, "feedback"),
+      (snapshot) => renderTeacherFeedbackList(snapshot.docs),
+      (error) => {
+        console.error("No s'ha pogut carregar la retroacció docent:", error);
+        document.getElementById("teacher-feedback-error").textContent =
+          "No s'ha pogut carregar la retroacció. Torna-ho a provar.";
+        document.getElementById("teacher-feedback-error").classList.remove("hidden");
+      }
+    );
+    openModal("modal-teacher-detail");
+  }
+
+  async function submitTeacherPost(event) {
+    event.preventDefault();
+    if (activePortal !== "teacher" || !state.teacherProfile) return;
+    const form = event.currentTarget;
+    const errorElement = document.getElementById("teacher-post-error");
+    const submitButton = document.getElementById("teacher-post-submit");
+    const postRef = doc(collection(db, "teacherPosts"));
+    const kind = document.getElementById("teacher-post-kind").value;
+    const post = {
+      id: postRef.id,
+      kind,
+      title: document.getElementById("teacher-post-title").value.trim(),
+      subject: document.getElementById("teacher-post-subject").value.trim(),
+      course: document.getElementById("teacher-post-course").value.trim(),
+      summary: document.getElementById("teacher-post-summary").value.trim(),
+      content: document.getElementById("teacher-post-content").value.trim(),
+      feedbackQuestion: document.getElementById("teacher-post-question").value.trim(),
+      authorId: state.currentUserId,
+      authorName: state.teacherProfile.name || "Professor/a",
+      createdAt: Date.now()
+    };
+
+    submitButton.disabled = true;
+    errorElement.classList.add("hidden");
+    try {
+      await setDoc(postRef, post);
+      form.reset();
+      closeModal("modal-teacher-post");
+      setTeacherPortalTab("resources");
+      showToast("Material docent publicat.");
+    } catch (error) {
+      console.error("No s'ha pogut publicar el material docent:", error);
+      errorElement.textContent = "No s'ha pogut publicar el material. Torna-ho a provar.";
+      errorElement.classList.remove("hidden");
+    } finally {
+      submitButton.disabled = false;
+    }
+  }
+
+  async function submitTeacherCorrection(event) {
+    event.preventDefault();
+    if (activePortal !== "teacher" || !state.teacherProfile) return;
+    const form = event.currentTarget;
+    const errorElement = document.getElementById("teacher-correction-error");
+    const submitButton = document.getElementById("teacher-correction-submit");
+    const requestRef = doc(collection(db, "teacherFeedbackRequests"));
+    const request = {
+      id: requestRef.id,
+      projectTitle: document.getElementById("teacher-correction-project").value.trim(),
+      subject: document.getElementById("teacher-correction-subject").value.trim(),
+      course: document.getElementById("teacher-correction-course").value.trim(),
+      brief: document.getElementById("teacher-correction-brief").value.trim(),
+      criteria: document.getElementById("teacher-correction-criteria").value.trim(),
+      approach: document.getElementById("teacher-correction-approach").value.trim(),
+      question: document.getElementById("teacher-correction-question").value.trim(),
+      authorId: state.currentUserId,
+      authorName: state.teacherProfile.name || "Professor/a",
+      createdAt: Date.now()
+    };
+
+    submitButton.disabled = true;
+    errorElement.classList.add("hidden");
+    try {
+      await setDoc(requestRef, request);
+      form.reset();
+      closeModal("modal-teacher-correction");
+      setTeacherPortalTab("corrections");
+      showToast("Petició de revisió publicada.");
+    } catch (error) {
+      console.error("No s'ha pogut publicar la petició de revisió:", error);
+      errorElement.textContent = "No s'ha pogut publicar la petició. Torna-ho a provar.";
+      errorElement.classList.remove("hidden");
+    } finally {
+      submitButton.disabled = false;
+    }
+  }
+
+  async function submitTeacherFeedback(event) {
+    event.preventDefault();
+    if (activePortal !== "teacher" || !state.teacherProfile || !activeTeacherItem) return;
+    const message = document.getElementById("teacher-feedback-message").value.trim();
+    if (!message) return;
+    const errorElement = document.getElementById("teacher-feedback-error");
+    const submitButton = document.getElementById("teacher-feedback-submit");
+    const parentCollection =
+      activeTeacherItem.type === "correction" ? "teacherFeedbackRequests" : "teacherPosts";
+    const feedbackRef = doc(collection(
+      db,
+      parentCollection,
+      activeTeacherItem.id,
+      "feedback"
+    ));
+
+    submitButton.disabled = true;
+    errorElement.classList.add("hidden");
+    try {
+      await setDoc(feedbackRef, {
+        id: feedbackRef.id,
+        authorId: state.currentUserId,
+        authorName: state.teacherProfile.name || "Professor/a",
+        text: message,
+        createdAt: Date.now()
+      });
+      document.getElementById("teacher-feedback-form").reset();
+      showToast("Retroacció enviada.");
+    } catch (error) {
+      console.error("No s'ha pogut enviar la retroacció docent:", error);
+      errorElement.textContent = "No s'ha pogut enviar la retroacció. Torna-ho a provar.";
+      errorElement.classList.remove("hidden");
+    } finally {
+      submitButton.disabled = false;
+    }
   }
 
   function refreshCurrentRoute() {
@@ -1213,8 +1617,12 @@ import {
     }
   };
   let activeSuggestionReference = null;
+  let suggestionPreviewOverlayRestored = false;
   let suggestionPreviewZoom = 1;
   let suggestionPreviewScale = 1;
+  let suggestionPreviewCanPan = false;
+  let suggestionPreviewPanX = 0;
+  let suggestionPreviewPanY = 0;
   const suggestionPreviewOriginalSize = { width: 1280, height: 720 };
   const savedScrollX = Number.isFinite(savedViewState.scrollX) ? savedViewState.scrollX : 0;
   const savedScrollY = Number.isFinite(savedViewState.scrollY) ? savedViewState.scrollY : 0;
@@ -1246,6 +1654,17 @@ import {
     if (ui.route === "profile") return ui.activeProfileId;
     if (ui.route === "messages") return ui.activeConversationId;
     return "";
+  }
+
+  function isPlatformMenuOverlay(overlay) {
+    return overlay?.type === "popover" && overlay.id === "platform-dropdown";
+  }
+
+  function updateSuggestionCaptureOption(reference) {
+    document.getElementById("suggestion-full-page-option").hidden = !reference?.overlay;
+    document.getElementById("suggestion-full-page-label").textContent = isPlatformMenuOverlay(reference?.overlay)
+      ? "Mostra el pop-up"
+      : "Veure tota la pàgina";
   }
 
   function getSuggestionPreviewOverlay() {
@@ -1314,6 +1733,7 @@ import {
 
   function notifySuggestionPreviewRoute() {
     if (!isFeedbackPreview || window.parent === window) return;
+    setSuggestionPreviewReady(false);
     window.parent.postMessage(
       {
         type: "suggestion-preview-route",
@@ -1323,6 +1743,76 @@ import {
       },
       window.location.origin
     );
+    updateSuggestionPreviewReadiness();
+  }
+
+  function setSuggestionPreviewReady(isReady) {
+    const wasReady = document.documentElement.dataset.suggestionPreviewReady === "true";
+    document.documentElement.dataset.suggestionPreviewReady = String(isReady);
+    if (isReady && !wasReady && window.parent !== window) {
+      window.parent.postMessage(
+        { type: "suggestion-preview-ready" },
+        window.location.origin
+      );
+    }
+  }
+
+  function getSuggestionPreviewRequiredCollections() {
+    const collectionsByRoute = {
+      discover: ["students", "projects"],
+      project: ["students", "projects", "comments"],
+      positions: ["students", "positions"],
+      messages: ["students", "conversations"],
+      profile: ["students", "projects", "comments"],
+      leaderboard: ["students", "pointsLedger"],
+      suggestions: ["students", "suggestions"]
+    };
+    const required = new Set(collectionsByRoute[ui.route] || []);
+    let overlay = getSuggestionPreviewOverlay();
+    const overlayText = previewParams.get("feedback-overlay");
+    if (!overlay && overlayText) {
+      try {
+        overlay = JSON.parse(overlayText);
+      } catch (error) {
+        console.warn("S'ha ignorat el popup inicial per determinar les dades de la rèplica.", error);
+      }
+    }
+
+    if (overlay?.type === "subject") {
+      required.add("students");
+      required.add("projects");
+    } else if (["project-wizard", "profile-edit"].includes(overlay?.type)) {
+      required.add("students");
+    } else if (overlay?.type === "popover" && overlay.id === "notif-dropdown") {
+      required.add("notifications");
+    }
+    return [...required];
+  }
+
+  function updateSuggestionPreviewReadiness() {
+    if (!isFeedbackPreview) return;
+    if (activePortal === "teacher") {
+      setSuggestionPreviewReady(true);
+      return;
+    }
+    if (activePortal !== "student") {
+      setSuggestionPreviewReady(false);
+      return;
+    }
+    const isReady = getSuggestionPreviewRequiredCollections().every((collectionName) =>
+      suggestionPreviewLoadedCollections.has(collectionName)
+    );
+    if (isReady && !suggestionPreviewOverlayRestored) {
+      suggestionPreviewOverlayRestored = true;
+      restoreSuggestionPreviewOverlay();
+    }
+    setSuggestionPreviewReady(isReady);
+  }
+
+  function markSuggestionPreviewCollectionLoaded(collectionName) {
+    if (!isFeedbackPreview) return;
+    suggestionPreviewLoadedCollections.add(collectionName);
+    updateSuggestionPreviewReadiness();
   }
 
   function captureCurrentScreen() {
@@ -1414,9 +1904,14 @@ import {
     const normalize = (value) =>
       value.normalize("NFD").replace(/\p{Diacritic}/gu, "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
     const normalizedName = normalize(name);
-    return state.students.find(
-      (student) => typeof student.name === "string" && normalize(student.name) === normalizedName
-    );
+    const candidates = state.students.filter((student) => {
+      if (typeof student.name !== "string") return false;
+      const studentName = normalize(student.name);
+      return studentName === normalizedName || studentName.startsWith(`${normalizedName} `);
+    });
+    const creatorCandidates = candidates.filter((student) => SUGGESTION_MANAGER_IDS.has(student.id));
+    if (creatorCandidates.length === 1) return creatorCandidates[0];
+    return candidates.length === 1 ? candidates[0] : undefined;
   }
 
   function getProjectParticipantIds(project) {
@@ -1454,6 +1949,69 @@ import {
 
   function canManageProject(project, userId = state.currentUserId) {
     return project.ownerId === userId || (project.participantsCanManage === true && isProjectParticipant(project, userId));
+  }
+
+  const PROJECT_VERSION_FIELDS = [
+    "title",
+    "category",
+    "aspect",
+    "cover",
+    "coverFramed",
+    "description",
+    "briefing",
+    "subject",
+    "professor",
+    "year",
+    "deadline",
+    "stage",
+    "teamType",
+    "participants",
+    "participantIds",
+    "participantDetails",
+    "participantsCanManage",
+    "seekingCollaborator",
+    "collaboratorRole",
+    "collaborationStartDate",
+    "collaborationEndDate",
+    "collaborationCompensation",
+    "collaborationLocation",
+    "collaborationPlace",
+    "collaborationTransport",
+    "collaborationExpenses",
+    "collaborationDetails",
+    "mediaUrl",
+    "mediaImages",
+    "feedbackType"
+  ];
+
+  function getProjectVersionSnapshot(project) {
+    return PROJECT_VERSION_FIELDS.reduce((snapshot, field) => {
+      if (Object.hasOwn(project, field)) snapshot[field] = project[field];
+      return snapshot;
+    }, {});
+  }
+
+  function getProjectVersions(project) {
+    const savedVersions = Array.isArray(project.versions)
+      ? project.versions.filter(
+          (version) =>
+            version &&
+            Number.isInteger(version.version) &&
+            version.version > 0 &&
+            version.snapshot &&
+            typeof version.snapshot === "object"
+        )
+      : [];
+    if (savedVersions.length) return [...savedVersions].sort((a, b) => a.version - b.version);
+
+    return [
+      {
+        version: 1,
+        createdAt: project.createdAt || new Date().toISOString(),
+        changeNote: "Versió inicial publicada",
+        snapshot: getProjectVersionSnapshot(project)
+      }
+    ];
   }
 
   function isProjectHiddenFromPortfolio(project, userId) {
@@ -1655,7 +2213,13 @@ import {
   function navigateTo(
     route,
     payloadId = null,
-    { restore = false, skipHistory = false, scrollX = savedScrollX, scrollY = savedScrollY } = {}
+    {
+      restore = false,
+      skipHistory = false,
+      scrollToTop = true,
+      scrollX = savedScrollX,
+      scrollY = savedScrollY
+    } = {}
   ) {
     if (route === "suggestions" && !isSuggestionManager()) {
       route = "discover";
@@ -1677,6 +2241,8 @@ import {
     }
 
     ui.route = route;
+    document.documentElement.classList.toggle("messages-route-active", route === "messages");
+    document.body.classList.toggle("messages-route-active", route === "messages");
     document.querySelector(".top-nav")?.classList.toggle(
       "search-hidden",
       route === "leaderboard" || route === "messages" || route === "suggestions" || route === "profile"
@@ -1713,7 +2279,7 @@ import {
     if (targetSection) targetSection.classList.remove("hidden");
 
     closeAllPopovers();
-    if (!restore) window.scrollTo({ top: 0, behavior: "smooth" });
+    if (!restore && scrollToTop) window.scrollTo({ top: 0, behavior: "smooth" });
 
     if (route === "discover") renderDiscoverView();
     if (route === "project") renderProjectDetailView();
@@ -1735,8 +2301,9 @@ import {
   // 6. HOMEPAGE - DESCOBRIMENT DE PROJECTES
   // =========================================================================
   function populateDynamicFilterOptions() {
-    const subjects = [...new Set(state.projects.map((p) => p.subject).filter(Boolean))];
-    const professors = [...new Set(state.projects.map((p) => p.professor).filter(Boolean))];
+    const activeProjects = state.projects.filter((project) => !project.deletedAt);
+    const subjects = [...new Set(activeProjects.map((p) => p.subject).filter(Boolean))];
+    const professors = [...new Set(activeProjects.map((p) => p.professor).filter(Boolean))];
 
     const subSel = document.getElementById("filter-subject");
     const profSel = document.getElementById("filter-professor");
@@ -1762,7 +2329,7 @@ import {
     const q = ui.searchQuery.trim().toLowerCase();
     let list = state.projects.filter((proj) => {
       const owner = getStudentById(proj.ownerId);
-      if (proj.archived) return false;
+      if (proj.archived || proj.deletedAt) return false;
       if (ui.selectedCategory !== "General" && proj.category !== ui.selectedCategory) return false;
       if (ui.filters.status === "active" && proj.status !== "In progress") return false;
       if (ui.filters.status !== "active" && ui.filters.status !== "all" && proj.status !== ui.filters.status) {
@@ -1884,7 +2451,7 @@ import {
           <div class="overlay-bottom">
             <h3>${userContentMarkup(proj.title)}</h3>
             <div class="overlay-meta">
-              <span>${escapeHtml(owner.name)}</span>
+              <button type="button" class="project-card-owner" data-open-profile="${escapeHtml(owner.id)}">${escapeHtml(owner.name)}</button>
               <span>${deadlineLabel} · ${commentsCount} comentaris</span>
             </div>
           </div>
@@ -1896,7 +2463,7 @@ import {
   function renderUserSearchResults(students) {
     const resultContainer = document.getElementById("user-search-results");
     const availableProjects = state.projects
-      .filter((project) => !project.archived)
+      .filter((project) => !project.archived && !project.deletedAt)
       .sort(
         (a, b) =>
           (b.createdTimestamp || 0) - (a.createdTimestamp || 0) ||
@@ -1932,13 +2499,13 @@ import {
         return `
           <article class="user-search-result">
             <div class="user-search-profile-card">
-              <div class="user-search-profile-info">
+              <button type="button" class="user-search-profile-info" data-open-profile="${escapeHtml(student.id)}">
                 <img src="${escapeHtml(student.avatar)}" alt="${escapeHtml(student.name)}" />
-                <div>
+                <span>
                   <strong>${escapeHtml(student.name)}</strong>
                   <span>${countLabel}</span>
-                </div>
-              </div>
+                </span>
+              </button>
               <button type="button" class="chip-action-btn" data-open-profile="${escapeHtml(student.id)}">Veure portafoli</button>
             </div>
             ${renderProjectSection("Projectes publicats", publishedProjects)}
@@ -2012,26 +2579,151 @@ import {
     projectDetailPage.style.setProperty("--project-detail-sticky-top", `${Math.ceil(navigationHeight + 16)}px`);
   }
 
+  function openProjectDeletionModal(project) {
+    pendingProjectDeletionId = project.id;
+    document.getElementById("project-deletion-form").reset();
+    document.getElementById("project-deletion-target").textContent = project.title || "Projecte sense títol";
+    document.getElementById("project-deletion-error")?.classList.add("hidden");
+    const submitButton = document.getElementById("project-deletion-submit");
+    submitButton.disabled = false;
+    submitButton.textContent = "Eliminar publicació";
+    openModal("modal-project-deletion");
+    document.getElementById("project-deletion-reason").focus();
+  }
+
+  async function submitProjectDeletion(event) {
+    event.preventDefault();
+    const project = state.projects.find((item) => item.id === pendingProjectDeletionId);
+    const currentUser = getCurrentUser();
+    const reasonInput = document.getElementById("project-deletion-reason");
+    const errorBox = document.getElementById("project-deletion-error");
+    const submitButton = document.getElementById("project-deletion-submit");
+    const reason = reasonInput.value.trim();
+
+    if (!project || project.deletedAt) {
+      errorBox.textContent = "Aquesta publicació ja no està disponible per eliminar.";
+      errorBox.classList.remove("hidden");
+      return;
+    }
+    if (!isSuggestionManager() && !canManageProject(project, currentUser.id)) {
+      errorBox.textContent = "No tens permís per eliminar aquesta publicació.";
+      errorBox.classList.remove("hidden");
+      return;
+    }
+    if (reason.length < 10) {
+      errorBox.textContent = "Indica un motiu amb almenys 10 caràcters.";
+      errorBox.classList.remove("hidden");
+      return;
+    }
+
+    submitButton.disabled = true;
+    submitButton.textContent = "Eliminant...";
+    errorBox.classList.add("hidden");
+    try {
+      const affectedUserIds = [
+        ...new Set([project.ownerId, ...getProjectParticipantIds(project)].filter(Boolean))
+      ];
+      await updateDoc(doc(db, "projects", project.id), {
+        deletedAt: serverTimestamp(),
+        deletedBy: currentUser.id,
+        deletedByName: currentUser.name,
+        deletionReason: reason,
+        deletedForUserIds: affectedUserIds
+      });
+
+      closeModal("modal-project-deletion");
+      pendingProjectDeletionId = "";
+      const owner = getStudentById(project.ownerId);
+      const followUpTasks = [
+        ...affectedUserIds
+          .filter((userId) => userId !== currentUser.id)
+          .map((userId) =>
+            pushNotification(
+              userId,
+              `La publicació «${project.title}» ha estat eliminada. Motiu: ${reason}`,
+              "removed-project",
+              project.id
+            )
+          )
+      ];
+      if (owner) {
+        followUpTasks.push(
+          updateDoc(doc(db, "students", owner.id), {
+            projectsCount: Math.max(0, (owner.projectsCount || 1) - 1)
+          })
+        );
+      }
+
+      const followUpResults = await Promise.allSettled(followUpTasks);
+      const failedFollowUps = followUpResults.filter((result) => result.status === "rejected").length;
+      if (failedFollowUps) {
+        console.error("La publicació s'ha eliminat, però han fallat algunes notificacions o l'actualització del recompte.");
+        showToast("Publicació eliminada. No s'han pogut completar tots els avisos o actualitzacions.");
+      } else {
+        showToast("Publicació eliminada. Les persones afectades poden consultar-la i presentar una reclamació.");
+      }
+    } catch (error) {
+      console.error("No s'ha pogut eliminar la publicació:", error);
+      errorBox.textContent = "No s'ha pogut eliminar la publicació. Torna-ho a provar.";
+      errorBox.classList.remove("hidden");
+      submitButton.disabled = false;
+      submitButton.textContent = "Eliminar publicació";
+    }
+  }
+
   function renderProjectDetailView() {
     if (!state.projectsLoaded) return;
     const container = document.getElementById("view-project-detail");
-    const proj = state.projects.find((p) => p.id === ui.activeProjectId);
-    if (!proj) {
+    const storedProj = state.projects.find((p) => p.id === ui.activeProjectId);
+    if (!storedProj) {
       navigateTo("discover");
       return;
     }
 
-    const owner = getStudentById(proj.ownerId);
+    const projectVersions = getProjectVersions(storedProj);
+    const selectedVersionIndex = Math.min(
+      projectVersionSelections.get(storedProj.id) ?? projectVersions.length - 1,
+      projectVersions.length - 1
+    );
+    const activeProjectVersion = projectVersions[selectedVersionIndex];
+    const versionSliderPadding = Number(Math.max((projectVersions.length - 1) * 0.1, 0.1).toFixed(2));
+    const versionSliderMarkup =
+      projectVersions.length > 1
+        ? `<label class="detail-project-version-control" for="project-version-slider">
+             <input
+               type="range"
+               id="project-version-slider"
+               min="${-versionSliderPadding}"
+               max="${projectVersions.length - 1 + versionSliderPadding}"
+               step="any"
+               value="${selectedVersionIndex}"
+               aria-label="Selecciona la versió del projecte"
+               aria-valuemin="1"
+               aria-valuemax="${projectVersions.length}"
+               aria-valuenow="${activeProjectVersion.version}"
+               aria-valuetext="Versió ${activeProjectVersion.version} de ${projectVersions.length}"
+             />
+           </label>`
+        : "";
+    const proj = { ...storedProj, ...activeProjectVersion.snapshot };
+    const owner = getStudentById(storedProj.ownerId);
     const currentUser = getCurrentUser();
-    const isOwner = proj.ownerId === currentUser.id;
-    const isParticipant = isProjectParticipant(proj, currentUser.id);
+    const isOwner = storedProj.ownerId === currentUser.id;
+    const isParticipant = isProjectParticipant(storedProj, currentUser.id);
+    const isAdmin = isSuggestionManager();
+    const isDeleted = Boolean(storedProj.deletedAt);
+    if (isDeleted && !isAdmin && !isParticipant) {
+      navigateTo("discover");
+      showToast("Aquesta publicació només és accessible per a les persones afectades.");
+      return;
+    }
     const projectPortfolioUserIds = new Set(
-      [proj.ownerId, ...getProjectParticipantIds(proj)].filter((id) => typeof id === "string" && id)
+      [storedProj.ownerId, ...getProjectParticipantIds(storedProj)].filter((id) => typeof id === "string" && id)
     );
     const hasOtherPortfolioUsers = [...projectPortfolioUserIds].some((id) => id !== currentUser.id);
-    const canManage = canManageProject(proj, currentUser.id);
-    const isHiddenFromMyPortfolio = isProjectHiddenFromPortfolio(proj, currentUser.id);
-    const projectComments = state.comments.filter((c) => c.projectId === proj.id);
+    const canManage = canManageProject(storedProj, currentUser.id) && !isDeleted;
+    const isHiddenFromMyPortfolio = isProjectHiddenFromPortfolio(storedProj, currentUser.id);
+    const projectComments = state.comments.filter((c) => c.projectId === storedProj.id);
 
     const projectMediaImages = (Array.isArray(proj.mediaImages) ? proj.mediaImages : [])
       .filter((image) => image && image.id && image.src);
@@ -2044,7 +2736,7 @@ import {
     const projectMediaImageMarkup = (image) => `
       <figure class="project-gallery-frame project-gallery-photo" id="project-media-${escapeHtml(image.id)}" tabindex="-1">
         <img src="${escapeHtml(image.src)}" alt="${escapeHtml(image.name || `Imatge del projecte ${proj.title}`)}" loading="lazy" />
-        <button type="button" class="project-gallery-comment-action" data-comment-project-photo="${escapeHtml(image.id)}" hidden>Comenta l'imatge</button>
+        ${!isDeleted ? `<button type="button" class="project-gallery-comment-action" data-comment-project-photo="${escapeHtml(image.id)}" hidden>Comenta l'imatge</button>` : ""}
       </figure>
     `;
 
@@ -2138,11 +2830,20 @@ import {
 
     container.innerHTML = `
       <div class="page-container project-detail-page">
+        ${
+          isDeleted
+            ? `<section class="project-removal-notice" aria-label="Publicació eliminada">
+                <strong>Aquesta publicació ha estat eliminada</strong>
+                <span>El ${escapeHtml(formatProjectDeletionDate(proj.deletedAt))} · per ${escapeHtml(proj.deletedByName || "Administració")}</span>
+                <p><strong>Motiu:</strong> ${escapeHtml(proj.deletionReason || "No s'ha indicat cap motiu.")}</p>
+              </section>`
+            : ""
+        }
         <section class="project-detail-main" aria-label="Projecte i galeria">
           <div class="detail-layout">
             <div class="project-gallery-column">
               <div class="project-gallery-stack" aria-label="Galeria d'imatges del projecte">
-                <figure class="project-gallery-frame project-gallery-cover ${isProjectCoverFramed(proj) ? "framed-cover" : ""}" style="--project-gallery-ratio: ${coverAspectRatio}">
+                <figure class="project-gallery-frame project-gallery-cover ${isProjectCoverFramed(proj) ? "framed-cover" : ""}" id="project-media-cover" style="--project-gallery-ratio: ${coverAspectRatio}">
                   <img src="${escapeHtml(proj.cover)}" alt="${escapeHtml(proj.title)}" />
                 </figure>
                 ${
@@ -2180,7 +2881,10 @@ import {
                 <span class="pill-tag ${proj.status === "In progress" ? "" : "success"}">${escapeHtml(proj.status)}</span>
               </div>
 
-              <h1 class="detail-project-title">${userContentMarkup(proj.title)}</h1>
+              <div class="detail-project-title-row">
+                <h1 class="detail-project-title">${userContentMarkup(proj.title)}</h1>
+                ${versionSliderMarkup}
+              </div>
 
               <div class="detail-participants">
                 <h2>Autoria i participants</h2>
@@ -2219,7 +2923,7 @@ import {
                           </div>
                           ${proj.collaborationDetails ? `<p class="detail-collaborator-details">${userContentMarkup(proj.collaborationDetails)}</p>` : ""}
                         </div>
-                        <button type="button" class="btn-secondary" data-contact-owner="${escapeHtml(owner.id)}">Contactar</button>
+                        ${!isDeleted ? `<button type="button" class="btn-secondary" data-contact-owner="${escapeHtml(owner.id)}">Contactar</button>` : ""}
                       </div>`
                   : ""
               }
@@ -2233,7 +2937,7 @@ import {
                     : ""
                 }
                 ${
-                  isOwner
+                  isOwner && !isDeleted
                     ? `<select id="owner-status-select" class="pill-select" aria-label="Canviar estat del projecte">
                          <option value="In progress" ${proj.status === "In progress" ? "selected" : ""}>En curs</option>
                          <option value="Submitted" ${proj.status === "Submitted" ? "selected" : ""}>Entregat (+5 pts)</option>
@@ -2241,7 +2945,7 @@ import {
                        </select>`
                     : ""
                 }
-                <button type="button" class="btn-primary" id="detail-comment-action">Comentar</button>
+                ${!isDeleted ? `<button type="button" class="btn-primary" id="detail-comment-action">Comentar</button>` : ""}
               </div>
             </aside>
           </div>
@@ -2257,27 +2961,31 @@ import {
             </select>
           </div>
 
-          <form id="add-comment-form" class="comment-composer">
-            <textarea id="new-comment-text" rows="3" placeholder="Escriu una crítica constructiva, suggeriment tècnic o referència útil (mínim 20 caràcters per obtenir punts)..." required></textarea>
-            ${
-              projectMediaImages.length
-                ? `<div class="comment-photo-linking" id="comment-photo-linking" hidden>
-                     <div class="comment-photo-reference-list" id="comment-photo-reference-list"></div>
-                     <button type="button" id="comment-photo-reference-clear">Treure totes</button>
-                   </div>`
-                : ""
-            }
-            <div class="composer-footer">
-              <span style="font-size:12px; color:var(--text-secondary);">
-                ${
-                  isOwner
-                    ? "Ets l'autor/a d'aquest projecte (pots valorar la utilitat dels comentaris d'1 a 5 estrelles)."
-                    : "Primer comentari: +15 pts · segon: +10 pts · tercer: +7 pts · a partir del quart: +5 pts."
-                }
-              </span>
-              <button type="submit" class="btn-primary">Publicar feedback</button>
-            </div>
-          </form>
+          ${
+            isDeleted
+              ? `<p class="project-removed-readonly">La publicació és de només lectura; no s'hi poden afegir comentaris.</p>`
+              : `<form id="add-comment-form" class="comment-composer">
+                  <textarea id="new-comment-text" rows="3" placeholder="Escriu una crítica constructiva, suggeriment tècnic o referència útil (mínim 20 caràcters per obtenir punts)..." required></textarea>
+                  ${
+                    projectMediaImages.length
+                      ? `<div class="comment-photo-linking" id="comment-photo-linking" hidden>
+                           <div class="comment-photo-reference-list" id="comment-photo-reference-list"></div>
+                           <button type="button" id="comment-photo-reference-clear">Treure totes</button>
+                         </div>`
+                      : ""
+                  }
+                  <div class="composer-footer">
+                    <span style="font-size:12px; color:var(--text-secondary);">
+                      ${
+                        isOwner
+                          ? "Ets l'autor/a d'aquest projecte (pots valorar la utilitat dels comentaris d'1 a 5 estrelles)."
+                          : "Primer comentari: +15 pts · segon: +10 pts · tercer: +7 pts · a partir del quart: +5 pts."
+                      }
+                    </span>
+                    <button type="submit" class="btn-primary">Publicar feedback</button>
+                  </div>
+                </form>`
+          }
 
           <div class="comment-list" id="project-comments-list"></div>
         </section>
@@ -2292,22 +3000,26 @@ import {
         }
 
         ${
-          canManage || isParticipant
+          canManage || isParticipant || isAdmin
             ? `<section class="project-management-section" id="project-management-section" aria-label="Gestionar projecte">
                 <div>
-                  <h2>Gestionar projecte i portafoli</h2>
-                  <p>${hasOtherPortfolioUsers ? "Pots amagar-lo només del teu portafoli. Les accions per a tothom afecten tots els participants i les llistes públiques." : "Les accions per a tothom afecten les llistes públiques."}</p>
+                  <h2>${isDeleted ? "Informació de moderació" : "Gestionar projecte i portafoli"}</h2>
+                  <p>${isDeleted ? "La publicació està retirada de les llistes públiques." : hasOtherPortfolioUsers ? "Pots amagar-lo només del teu portafoli. Les accions per a tothom afecten tots els participants i les llistes públiques." : "Les accions per a tothom afecten les llistes públiques."}</p>
                 </div>
                 <div class="project-management-actions">
                   ${
-                    isParticipant && hasOtherPortfolioUsers
+                    !isDeleted && isParticipant && hasOtherPortfolioUsers
                       ? `<button type="button" class="btn-secondary-pill" id="toggle-my-project-portfolio">${isHiddenFromMyPortfolio ? "Tornar a afegir al meu portafoli" : "Arxivar només al meu portafoli"}</button>`
                       : ""
                   }
                   ${
-                    canManage
-                      ? `<button type="button" class="btn-secondary-pill" id="archive-project-btn">${proj.archived ? "Desarxivar per a tothom" : "Arxivar per a tothom"}</button>
-                         <button type="button" class="project-delete-btn" id="delete-project-btn">Eliminar per a tothom</button>`
+                    !isDeleted && canManage
+                      ? `<button type="button" class="btn-secondary-pill" id="archive-project-btn">${proj.archived ? "Desarxivar per a tothom" : "Arxivar per a tothom"}</button>`
+                      : ""
+                  }
+                  ${
+                    !isDeleted && (canManage || isAdmin)
+                      ? `<button type="button" class="project-delete-btn" id="delete-project-btn">Eliminar per a tothom</button>`
                       : ""
                   }
                 </div>
@@ -2319,12 +3031,12 @@ import {
 
     updateProjectDetailStickyTop();
 
-    document.getElementById("detail-comment-action").addEventListener("click", () => {
+    document.getElementById("detail-comment-action")?.addEventListener("click", () => {
       document.getElementById("project-comments-section").scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
     const galleryStack = document.querySelector(".project-gallery-stack");
-    if (galleryStack) {
+    if (galleryStack && !isDeleted) {
       galleryStack.addEventListener("click", (event) => {
         const target = event.target;
         if (!(target instanceof Element)) return;
@@ -2387,22 +3099,22 @@ import {
     const editBtn = document.getElementById("edit-project-btn");
     if (editBtn) {
       editBtn.addEventListener("click", () => {
-        if (!canManageProject(proj, currentUser.id)) {
+        if (!canManageProject(storedProj, currentUser.id)) {
           showToast("No tens permís per editar aquest projecte.");
           return;
         }
-        openEditProjectModal(proj);
+        openEditProjectModal(storedProj);
       });
     }
 
     const myPortfolioButton = document.getElementById("toggle-my-project-portfolio");
     if (myPortfolioButton) {
       myPortfolioButton.addEventListener("click", async () => {
-        if (!isProjectParticipant(proj, currentUser.id)) {
+        if (!isProjectParticipant(storedProj, currentUser.id)) {
           showToast("Només els participants poden canviar el seu portafoli.");
           return;
         }
-        await updateDoc(doc(db, "projects", proj.id), {
+        await updateDoc(doc(db, "projects", storedProj.id), {
           hiddenFromPortfolioBy: isHiddenFromMyPortfolio
             ? arrayRemove(currentUser.id)
             : arrayUnion(currentUser.id)
@@ -2415,24 +3127,143 @@ import {
     if (statusSel) {
       statusSel.addEventListener("change", async (e) => {
         const newStatus = e.target.value;
-        await updateDoc(doc(db, "projects", proj.id), { status: newStatus });
+        await updateDoc(doc(db, "projects", storedProj.id), { status: newStatus });
         if (newStatus === "Submitted") {
-          await awardPoints(currentUser.id, `submit-${proj.id}`, 5, `Projecte entregat: ${proj.title}`);
+          await awardPoints(currentUser.id, `submit-${storedProj.id}`, 5, `Projecte entregat: ${storedProj.title}`);
         } else if (newStatus === "Resolved") {
-          await awardPoints(currentUser.id, `resolve-${proj.id}`, 5, `Projecte resolt: ${proj.title}`);
+          await awardPoints(currentUser.id, `resolve-${storedProj.id}`, 5, `Projecte resolt: ${storedProj.title}`);
         }
+      });
+    }
+
+    const versionSlider = document.getElementById("project-version-slider");
+    if (versionSlider) {
+      let pendingKeyboardVersionIndex = null;
+      let pointerDrag = null;
+      const thumbRadius = 15;
+      const dragResistance = 0.72;
+      const magneticRadius = 0.14;
+      const getNearestVersionIndex = () =>
+        Math.max(0, Math.min(Math.round(Number(versionSlider.value)), projectVersions.length - 1));
+
+      const updateVersionAccessibility = () => {
+        const index = getNearestVersionIndex();
+        const version = projectVersions[index];
+        if (!version) return;
+        versionSlider.setAttribute("aria-valuenow", String(version.version));
+        versionSlider.setAttribute("aria-valuetext", `Versió ${version.version} de ${projectVersions.length}`);
+      };
+
+      const commitVersionSelection = () => {
+        const index = getNearestVersionIndex();
+        pointerDrag = null;
+        pendingKeyboardVersionIndex = null;
+        versionSlider.value = String(index);
+        projectVersionSelections.set(storedProj.id, index);
+        renderProjectDetailView();
+      };
+
+      const getPointerValue = (clientX) => {
+        const bounds = versionSlider.getBoundingClientRect();
+        const travel = Math.max(bounds.width - thumbRadius * 2, 1);
+        const fraction = Math.max(0, Math.min((clientX - bounds.left - thumbRadius) / travel, 1));
+        const minimum = Number(versionSlider.min);
+        const maximum = Number(versionSlider.max);
+        return minimum + fraction * (maximum - minimum);
+      };
+
+      const applyBreakpointMagnet = (value) => {
+        const nearestStop = Math.round(value);
+        const distance = value - nearestStop;
+        if (Math.abs(distance) >= magneticRadius) return value;
+        const easedDistance =
+          Math.sign(distance) * magneticRadius * Math.pow(Math.abs(distance) / magneticRadius, 1.6);
+        return nearestStop + easedDistance;
+      };
+
+      versionSlider.addEventListener("input", updateVersionAccessibility);
+      versionSlider.addEventListener("change", commitVersionSelection);
+      versionSlider.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || event.isPrimary === false) return;
+        const bounds = versionSlider.getBoundingClientRect();
+        const travel = Math.max(bounds.width - thumbRadius * 2, 1);
+        const minimum = Number(versionSlider.min);
+        const maximum = Number(versionSlider.max);
+        const currentValue = Number(versionSlider.value);
+        const currentFraction = (currentValue - minimum) / (maximum - minimum);
+        const thumbCenter = bounds.left + thumbRadius + currentFraction * travel;
+        const startsOnThumb = Math.abs(event.clientX - thumbCenter) <= thumbRadius + 5;
+        const initialValue = startsOnThumb ? currentValue : getPointerValue(event.clientX);
+        const startValue = Math.max(0, Math.min(initialValue, projectVersions.length - 1));
+
+        event.preventDefault();
+        versionSlider.focus({ preventScroll: true });
+        versionSlider.setPointerCapture(event.pointerId);
+        pointerDrag = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startValue
+        };
+        if (!startsOnThumb) {
+          versionSlider.value = String(pointerDrag.startValue);
+          updateVersionAccessibility();
+        }
+      });
+      versionSlider.addEventListener("pointermove", (event) => {
+        if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+        const bounds = versionSlider.getBoundingClientRect();
+        const travel = Math.max(bounds.width - thumbRadius * 2, 1);
+        const minimum = Number(versionSlider.min);
+        const maximum = Number(versionSlider.max);
+        const movement =
+          ((event.clientX - pointerDrag.startX) / travel) * (maximum - minimum) * dragResistance;
+        const rawValue = Math.max(
+          0,
+          Math.min(pointerDrag.startValue + movement, projectVersions.length - 1)
+        );
+        versionSlider.value = String(applyBreakpointMagnet(rawValue));
+        updateVersionAccessibility();
+      });
+      const finishPointerDrag = (event) => {
+        if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+        commitVersionSelection();
+      };
+      versionSlider.addEventListener("pointerup", finishPointerDrag);
+      versionSlider.addEventListener("pointercancel", finishPointerDrag);
+      versionSlider.addEventListener("keydown", (event) => {
+        const currentIndex = pendingKeyboardVersionIndex ?? getNearestVersionIndex();
+        let nextIndex;
+        if (event.key === "ArrowRight" || event.key === "ArrowUp") nextIndex = currentIndex + 1;
+        else if (event.key === "ArrowLeft" || event.key === "ArrowDown") nextIndex = currentIndex - 1;
+        else if (event.key === "Home") nextIndex = 0;
+        else if (event.key === "End") nextIndex = projectVersions.length - 1;
+        else return;
+
+        event.preventDefault();
+        pendingKeyboardVersionIndex = Math.max(0, Math.min(nextIndex, projectVersions.length - 1));
+        versionSlider.value = String(pendingKeyboardVersionIndex);
+        updateVersionAccessibility();
+      });
+      versionSlider.addEventListener("keyup", (event) => {
+        if (pendingKeyboardVersionIndex === null) return;
+        if (["ArrowRight", "ArrowUp", "ArrowLeft", "ArrowDown", "Home", "End"].includes(event.key)) {
+          commitVersionSelection();
+        }
+      });
+      versionSlider.addEventListener("blur", () => {
+        if (pendingKeyboardVersionIndex !== null) commitVersionSelection();
       });
     }
 
     const archiveProjectButton = document.getElementById("archive-project-btn");
     if (archiveProjectButton) {
       archiveProjectButton.addEventListener("click", async () => {
-        if (!canManageProject(proj, currentUser.id)) {
+        if (!canManageProject(storedProj, currentUser.id)) {
           showToast("No tens permís per arxivar aquest projecte per a tothom.");
           return;
         }
-        const nextArchived = !Boolean(proj.archived);
-        await updateDoc(doc(db, "projects", proj.id), { archived: nextArchived });
+        const nextArchived = !Boolean(storedProj.archived);
+        await updateDoc(doc(db, "projects", storedProj.id), { archived: nextArchived });
         showToast(nextArchived ? "Projecte arxivat per a tothom." : "Projecte desarxivat per a tothom.");
       });
     }
@@ -2440,23 +3271,11 @@ import {
     const deleteProjectButton = document.getElementById("delete-project-btn");
     if (deleteProjectButton) {
       deleteProjectButton.addEventListener("click", async () => {
-        if (!canManageProject(proj, currentUser.id)) {
+        if (!isSuggestionManager() && !canManageProject(storedProj, currentUser.id)) {
           showToast("No tens permís per eliminar aquest projecte per a tothom.");
           return;
         }
-        if (!window.confirm(`Vols eliminar definitivament «${proj.title}»? També s'eliminaran els comentaris d'aquest projecte.`)) return;
-        await deleteDoc(doc(db, "projects", proj.id));
-        const relatedComments = state.comments.filter((c) => c.projectId === proj.id);
-        for (const c of relatedComments) {
-          await deleteDoc(doc(db, "comments", c.id));
-        }
-        await setDoc(
-          doc(db, "students", owner.id),
-          { projectsCount: Math.max(0, (owner.projectsCount || 1) - 1) },
-          { merge: true }
-        );
-        navigateTo("discover");
-        showToast("Projecte eliminat.");
+        openProjectDeletionModal(storedProj);
       });
     }
 
@@ -2464,7 +3283,7 @@ import {
       renderCommentsList(proj, e.target.value);
     });
 
-    document.getElementById("add-comment-form").addEventListener("submit", async (e) => {
+    document.getElementById("add-comment-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const textarea = document.getElementById("new-comment-text");
       const text = textarea.value.trim();
@@ -2541,7 +3360,7 @@ import {
     });
 
     if (comments.length === 0) {
-      listEl.innerHTML = `<p style="color:var(--text-muted); text-align:center; padding:24px;">Encara no hi ha comentaris. Sigues el primer a ajudar aquest projecte!</p>`;
+      listEl.innerHTML = `<p style="color:var(--text-muted); text-align:center; padding:24px;">${proj.deletedAt ? "Encara no hi ha comentaris en aquesta publicació." : "Encara no hi ha comentaris. Sigues el primer a ajudar aquest projecte!"}</p>`;
       return;
     }
 
@@ -2550,7 +3369,7 @@ import {
         const author = getStudentById(c.authorId);
         const secondedBy = Array.isArray(c.secondedBy) ? c.secondedBy : [];
         const isSeconded = secondedBy.includes(currentUser.id);
-        const canRate = isProjectOwner && c.authorId !== currentUser.id;
+        const canRate = !proj.deletedAt && isProjectOwner && c.authorId !== currentUser.id;
         const referencedImageIds =
           Array.isArray(c.mediaImageIds) && c.mediaImageIds.length
             ? c.mediaImageIds
@@ -2601,11 +3420,15 @@ import {
             }
             <div class="comment-actions">
               <div class="comment-btn-group">
-                <button type="button" class="chip-action-btn ${isSeconded ? "active" : ""}" data-second-comment="${c.id}">
-                  &#9650; Secundo (${secondedBy.length})
-                </button>
                 ${
-                  c.authorId !== currentUser.id
+                  !proj.deletedAt
+                    ? `<button type="button" class="chip-action-btn ${isSeconded ? "active" : ""}" data-second-comment="${c.id}">
+                        &#9650; Estic d'acord (${secondedBy.length})
+                      </button>`
+                    : ""
+                }
+                ${
+                  !proj.deletedAt && c.authorId !== currentUser.id
                     ? `<button type="button" class="chip-action-btn" data-private-reply="${c.authorId}" data-ref-project="${proj.id}" data-ref-comment="${c.id}" data-ref-photo="${referencedImage ? escapeHtml(referencedImage.id) : ""}" data-ref-photo-label="${referencedImage ? escapeHtml(referencedImage.name || "Fotografia del projecte") : ""}" data-ref-label="Comentari a: ${escapeHtml(proj.title)}">
                         Respondre en privat
                       </button>`
@@ -2621,6 +3444,7 @@ import {
 
     listEl.querySelectorAll("[data-second-comment]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (proj.deletedAt) return;
         const com = state.comments.find((item) => item.id === btn.dataset.secondComment);
         if (!com) return;
         if (com.authorId === currentUser.id) {
@@ -2649,6 +3473,7 @@ import {
 
     listEl.querySelectorAll("[data-rate-comment]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (proj.deletedAt) return;
         const com = state.comments.find((item) => item.id === btn.dataset.rateComment);
         const stars = Number(btn.dataset.star);
         if (!com || !isProjectOwner) return;
@@ -2904,7 +3729,7 @@ import {
     const pos = state.positions.find((p) => p.id === posId);
     if (!pos) return;
     const currentUser = getCurrentUser();
-    const myProjects = state.projects.filter((p) => p.ownerId === currentUser.id);
+    const myProjects = state.projects.filter((p) => p.ownerId === currentUser.id && !p.deletedAt);
     document.getElementById("apply-pos-id").value = pos.id;
     document.getElementById("apply-pos-summary").textContent = `${pos.title} · ${pos.projectTitle}`;
     document.getElementById("apply-portfolio-project").innerHTML =
@@ -2916,7 +3741,16 @@ import {
   // =========================================================================
   // 9. MISSATGERIA PRIVADA EN TEMPS REAL
   // =========================================================================
+  const MAX_CHAT_ATTACHMENT_SIZE = 20 * 1024 * 1024;
+  const MAX_CHAT_ATTACHMENTS_PER_MESSAGE = 5;
   let pendingMessageReference = null;
+  let pendingMessageFiles = [];
+  let pendingMessageConversationId = null;
+  const sendingMessageConversationIds = new Set();
+  let chatProjectPickerRecipientId = null;
+  let chatProjectPickerUserId = null;
+  let chatProjectPickerProjectId = null;
+  let chatProjectPickerQuery = "";
   const pendingReadConversationIds = new Set();
   const conversationDrafts = new Map();
   const typingIdleTimers = new Map();
@@ -2932,6 +3766,7 @@ import {
 
   function stopTypingIndicator(conversationId, userId) {
     clearLocalTypingState(conversationId);
+    if (isFeedbackPreview) return;
     updateDoc(doc(db, "conversations", conversationId), {
       [`typingUsers.${userId}`]: deleteField()
     }).catch((error) => {
@@ -2940,6 +3775,7 @@ import {
   }
 
   function updateTypingIndicator(conversationId, userId) {
+    if (isFeedbackPreview) return;
     const now = Date.now();
     const timer = typingIdleTimers.get(conversationId);
     if (timer) clearTimeout(timer);
@@ -2958,6 +3794,7 @@ import {
   }
 
   async function markConversationMessagesRead(conversation, userId) {
+    if (isFeedbackPreview) return;
     if (pendingReadConversationIds.has(conversation.id)) return;
     if (!hasUnreadMessagesForUser(conversation, userId)) return;
 
@@ -3009,7 +3846,8 @@ import {
       conv = {
         id: convId,
         participantIds: [currentUser.id, otherStudentId],
-        messages: []
+        messages: [],
+        lastMessageAt: Date.now()
       };
       await setDoc(doc(db, "conversations", convId), conv);
     } else {
@@ -3039,6 +3877,8 @@ import {
 
     showArchivedConversations = false;
     updateConversationArchiveToggle();
+    if (pendingMessageConversationId !== conv.id) pendingMessageFiles = [];
+    pendingMessageConversationId = conv.id;
     pendingMessageReference = contextRef;
     ui.activeConversationId = conv.id;
     navigateTo("messages", conv.id);
@@ -3133,29 +3973,92 @@ import {
   }
 
   function getVisibleConversations(currentUser) {
-    return state.conversations.filter((conversation) =>
+    const conversations = state.conversations.filter((conversation) =>
       Array.isArray(conversation.participantIds) &&
       conversation.participantIds.includes(currentUser.id) &&
       !conversation.hiddenFor?.includes(currentUser.id) &&
       (Boolean(conversation.archivedFor?.includes(currentUser.id)) === showArchivedConversations)
     );
+    return conversations.sort((a, b) => getConversationRecency(b) - getConversationRecency(a));
+  }
+
+  function getConversationRecency(conversation) {
+    const getTimestamp = (value) => {
+      if (typeof value === "number") return value;
+      if (value instanceof Date) return value.getTime();
+      if (value && typeof value.toMillis === "function") return value.toMillis();
+      if (value && typeof value.toDate === "function") return value.toDate().getTime();
+      const timestamp = new Date(value || "").getTime();
+      return Number.isFinite(timestamp) ? timestamp : 0;
+    };
+    const lastMessage = Array.isArray(conversation.messages)
+      ? conversation.messages[conversation.messages.length - 1]
+      : null;
+    const messageIdTimestamp = String(lastMessage?.id || "").match(/\d{13}/)?.[0];
+    const conversationIdTimestamp = String(conversation.id || "").match(/\d{13}/)?.[0];
+    const timestamps = [
+      conversation.lastMessageAt,
+      lastMessage?.sentAt,
+      lastMessage?.createdTimestamp,
+      messageIdTimestamp ? Number(messageIdTimestamp) : 0,
+      conversation.createdAt,
+      conversationIdTimestamp ? Number(conversationIdTimestamp) : 0
+    ];
+
+    for (const value of timestamps) {
+      const timestamp = getTimestamp(value);
+      if (timestamp > 0) return timestamp;
+    }
+
+    const timeOfDay = String(lastMessage?.timestamp || "").match(/^(\d{1,2}):(\d{2})$/);
+    if (!timeOfDay) return 0;
+    const date = new Date();
+    date.setHours(Number(timeOfDay[1]), Number(timeOfDay[2]), 0, 0);
+    if (date.getTime() > Date.now()) date.setDate(date.getDate() - 1);
+    return date.getTime();
+  }
+
+  function getConversationCounterpart(conversation, userId) {
+    const otherId = conversation.participantIds.find((id) => id !== userId);
+    const other = getStudentById(otherId);
+    if (!conversation.deletedParticipantIds?.includes(otherId)) return other;
+    return {
+      ...other,
+      id: otherId,
+      name: "Compte eliminat",
+      year: "",
+      email: "",
+      avatar: makeInitialAvatar("CE", "#8f7cf6")
+    };
   }
 
   function getConversationListMarkup(conversations, currentUser, filterQ) {
     return conversations
       .map((conv) => {
-        const otherId = conv.participantIds.find((id) => id !== currentUser.id);
-        const other = getStudentById(otherId);
+        const other = getConversationCounterpart(conv, currentUser.id);
         if (filterQ && !other.name.toLowerCase().includes(filterQ)) return "";
         const messages = Array.isArray(conv.messages) ? conv.messages : [];
         const lastMessage = messages[messages.length - 1];
         const hasUnreadMessages = hasUnreadMessagesForUser(conv, currentUser.id);
+        const isOtherDeleted = conv.deletedParticipantIds?.includes(other.id) === true;
         return `
           <div class="conv-item ${conv.id === ui.activeConversationId ? "active" : ""}${hasUnreadMessages ? " unread" : ""}" data-select-conv="${conv.id}">
-            <img src="${escapeHtml(other.avatar)}" alt="${escapeHtml(other.name)}" />
+            ${
+              isOtherDeleted
+                ? `<img src="${escapeHtml(other.avatar)}" alt="${escapeHtml(other.name)}" />`
+                : `<button type="button" class="conv-profile-avatar" data-open-profile="${escapeHtml(other.id)}" aria-label="Obrir perfil de ${escapeHtml(other.name)}">
+                    <img src="${escapeHtml(other.avatar)}" alt="" />
+                  </button>`
+            }
             <div class="conv-info">
               <div class="conv-title-row">
-                <strong title="${escapeHtml(other.name)}">${escapeHtml(other.name)}</strong>
+                ${
+                  isOtherDeleted
+                    ? `<strong title="${escapeHtml(other.name)}">${escapeHtml(other.name)}</strong>`
+                    : `<button type="button" class="conv-profile-name" data-open-profile="${escapeHtml(other.id)}" title="Obrir perfil de ${escapeHtml(other.name)}">
+                        <strong>${escapeHtml(other.name)}</strong>
+                      </button>`
+                }
                 <div class="chat-conversation-menu-wrap">
                   <button type="button" class="chat-conversation-menu-trigger" data-chat-menu-trigger aria-label="Opcions del xat amb ${escapeHtml(other.name)}" aria-haspopup="menu" aria-expanded="false" aria-controls="chat-conversation-menu-${escapeHtml(conv.id)}">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -3226,7 +4129,7 @@ import {
   function bindConversationList(listContainer) {
     listContainer.querySelectorAll("[data-select-conv]").forEach((item) => {
       item.addEventListener("click", (event) => {
-        if (event.target.closest(".chat-conversation-menu-wrap")) return;
+        if (event.target.closest(".chat-conversation-menu-wrap, [data-open-profile]")) return;
         ui.activeConversationId = item.dataset.selectConv;
         document.getElementById("chat-shell").classList.add("mobile-thread-open");
         renderMessagesView();
@@ -3234,25 +4137,352 @@ import {
     });
   }
 
+  function isChatProjectPriority(project) {
+    const daysLeft = getDaysUntilDeadline(project.deadline);
+    return project.status === "In progress" && Number.isFinite(daysLeft) && daysLeft <= 7;
+  }
+
+  function sortChatProjectsByRecency(projects) {
+    return projects.sort(
+      (a, b) =>
+        (b.createdTimestamp || 0) - (a.createdTimestamp || 0) ||
+        new Date(b.createdAt) - new Date(a.createdAt)
+    );
+  }
+
+  function getChatProjectsForStudent(studentId) {
+    return sortChatProjectsByRecency(
+      state.projects.filter(
+        (project) =>
+          !project.archived &&
+          !project.deletedAt &&
+          (project.ownerId === studentId || getProjectParticipantIds(project).includes(studentId))
+      )
+    );
+  }
+
+  function getChatProjectSuggestionMarkup(projects, emptyMessage) {
+    if (!projects.length) return `<p class="chat-project-picker-empty">${escapeHtml(emptyMessage)}</p>`;
+    const priorityProjects = projects.filter(isChatProjectPriority);
+    const recentProjects = projects.filter((project) => !isChatProjectPriority(project));
+    const renderGroup = (title, items) =>
+      items.length
+        ? `<section class="chat-project-picker-group">
+            <h3>${title}</h3>
+            ${items
+              .map((project) => {
+                const owner = getStudentById(project.ownerId);
+                return `<button type="button" class="chat-project-picker-project" data-chat-project-select="${escapeHtml(project.id)}">
+                  <img src="${escapeHtml(project.cover || "")}" alt="" loading="lazy" />
+                  <span>
+                    <strong>${escapeHtml(project.title || "Projecte sense títol")}</strong>
+                    <small>${escapeHtml(owner?.name || "Usuari")}${isChatProjectPriority(project) ? " · Prioritari" : ""}</small>
+                  </span>
+                </button>`;
+              })
+              .join("")}
+          </section>`
+        : "";
+    return `${renderGroup("Prioritaris", priorityProjects)}${renderGroup("Més recents", recentProjects)}`;
+  }
+
+  function renderChatProjectPicker() {
+    const results = document.getElementById("chat-project-picker-results");
+    const searchInput = document.getElementById("chat-project-search");
+    if (!results || !searchInput) return;
+
+    if (chatProjectPickerProjectId) {
+      const project = state.projects.find((item) => item.id === chatProjectPickerProjectId);
+      if (!project) {
+        chatProjectPickerProjectId = null;
+        results.innerHTML = `<p class="chat-project-picker-empty">Aquest treball ja no està disponible.</p>`;
+        return;
+      }
+      const galleryImages = (Array.isArray(project.mediaImages) ? project.mediaImages : [])
+        .filter((image) => image && typeof image.id === "string" && typeof image.src === "string" && image.src);
+      const imageChoices = [
+        project.cover
+          ? {
+              id: "cover",
+              label: "Portada",
+              src: project.cover
+            }
+          : null,
+        ...galleryImages.map((image) => ({
+          id: image.id,
+          label: image.name || "Imatge de la galeria",
+          src: image.src
+        }))
+      ].filter(Boolean);
+      results.innerHTML = `
+        <button type="button" class="chat-project-picker-back" data-chat-project-picker-back>← Tornar als treballs</button>
+        <h3 class="chat-project-picker-selected-title">${escapeHtml(project.title || "Projecte sense títol")}</h3>
+        <p class="chat-project-picker-hint">Tria la portada o una imatge de la galeria per afegir-hi una referència.</p>
+        <div class="chat-project-picker-images">
+          ${imageChoices
+            .map(
+              (image) => `<button type="button" class="chat-project-picker-image" data-chat-project-image="${escapeHtml(image.id)}">
+                <img src="${escapeHtml(image.src)}" alt="" loading="lazy" />
+                <span>${escapeHtml(image.label)}</span>
+              </button>`
+            )
+            .join("")}
+          ${
+            imageChoices.length
+              ? ""
+              : `<p class="chat-project-picker-empty">Aquest treball encara no té imatges disponibles.</p>`
+          }
+        </div>
+      `;
+      return;
+    }
+
+    if (chatProjectPickerUserId) {
+      const student = getStudentById(chatProjectPickerUserId);
+      results.innerHTML = `
+        <button type="button" class="chat-project-picker-back" data-chat-project-picker-user-back>← Tornar als resultats</button>
+        <h3 class="chat-project-picker-selected-title">Treballs de ${escapeHtml(student?.name || "l'usuari")}</h3>
+        ${getChatProjectSuggestionMarkup(getChatProjectsForStudent(chatProjectPickerUserId), "Aquest usuari encara no té treballs disponibles.")}
+      `;
+      return;
+    }
+
+    const query = chatProjectPickerQuery.trim().toLocaleLowerCase();
+    if (query) {
+      const currentUserId = getCurrentUser().id;
+      const matchingStudents = state.students
+        .filter(
+          (student) =>
+            student.id !== currentUserId &&
+            [student.name, student.email, student.year]
+              .filter((value) => typeof value === "string")
+              .some((value) => value.toLocaleLowerCase().includes(query))
+        )
+        .sort((a, b) => a.name.localeCompare(b.name, "ca"))
+        .slice(0, 6);
+      const searchableProjects = state.projects
+        .filter((project) => !project.archived && !project.deletedAt)
+        .filter((project) => {
+          const owner = getStudentById(project.ownerId);
+          return [project.title, project.category, project.subject, owner?.name]
+            .filter((value) => typeof value === "string")
+            .some((value) => value.toLocaleLowerCase().includes(query));
+        });
+      searchableProjects.sort(
+        (a, b) =>
+          Number(isChatProjectPriority(b)) - Number(isChatProjectPriority(a)) ||
+          (b.createdTimestamp || 0) - (a.createdTimestamp || 0) ||
+          new Date(b.createdAt) - new Date(a.createdAt)
+      );
+      const matchingProjects = searchableProjects.slice(0, 10);
+      results.innerHTML = `
+        ${
+          matchingStudents.length
+            ? `<section class="chat-project-picker-group">
+                <h3>Usuaris</h3>
+                ${matchingStudents
+                  .map(
+                    (student) => `<button type="button" class="chat-project-picker-project" data-chat-project-user="${escapeHtml(student.id)}">
+                      <img src="${escapeHtml(student.avatar || "")}" alt="" loading="lazy" />
+                      <span><strong>${escapeHtml(student.name)}</strong><small>${escapeHtml(student.year || "Veure els seus treballs")}</small></span>
+                    </button>`
+                  )
+                  .join("")}
+              </section>`
+            : ""
+        }
+        ${
+          matchingProjects.length
+            ? `<section class="chat-project-picker-group">
+                <h3>Treballs</h3>
+                ${matchingProjects
+                  .map((project) => {
+                    const owner = getStudentById(project.ownerId);
+                    return `<button type="button" class="chat-project-picker-project" data-chat-project-select="${escapeHtml(project.id)}">
+                      <img src="${escapeHtml(project.cover || "")}" alt="" loading="lazy" />
+                      <span>
+                        <strong>${escapeHtml(project.title || "Projecte sense títol")}</strong>
+                        <small>${escapeHtml(owner?.name || "Usuari")}${isChatProjectPriority(project) ? " · Prioritari" : ""}</small>
+                      </span>
+                    </button>`;
+                  })
+                  .join("")}
+              </section>`
+            : ""
+        }
+        ${
+          matchingStudents.length || matchingProjects.length
+            ? ""
+            : `<p class="chat-project-picker-empty">No s'han trobat usuaris ni treballs.</p>`
+        }
+      `;
+      return;
+    }
+
+    const recipient = getStudentById(chatProjectPickerRecipientId);
+    results.innerHTML = `
+      <h3 class="chat-project-picker-selected-title">Treballs de ${escapeHtml(recipient?.name || "l'usuari del xat")}</h3>
+      ${getChatProjectSuggestionMarkup(getChatProjectsForStudent(chatProjectPickerRecipientId), "Aquest usuari encara no té treballs disponibles.")}
+    `;
+  }
+
+  function openChatProjectPicker(recipientId) {
+    chatProjectPickerRecipientId = recipientId;
+    chatProjectPickerUserId = null;
+    chatProjectPickerProjectId = null;
+    chatProjectPickerQuery = "";
+    document.getElementById("chat-project-search").value = "";
+    renderChatProjectPicker();
+    openModal("modal-chat-project-picker");
+  }
+
+  function formatChatFileSize(size) {
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  async function deleteUploadedChatAttachments(attachments) {
+    const cleanupResults = await Promise.allSettled(
+      attachments.map((attachment) => deleteObject(ref(storage, attachment.storagePath)))
+    );
+    const cleanupFailure = cleanupResults.find((result) => result.status === "rejected");
+    if (cleanupFailure) {
+      console.error("No s'han pogut netejar tots els adjunts pujats:", cleanupFailure.reason);
+    }
+  }
+
+  function getSafeChatAttachmentUrl(value) {
+    if (typeof value !== "string") return "";
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" && url.hostname === "firebasestorage.googleapis.com"
+        ? url.href
+        : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function initializeChatProjectPicker() {
+    const modal = document.getElementById("modal-chat-project-picker");
+    const searchInput = document.getElementById("chat-project-search");
+    searchInput.addEventListener("input", () => {
+      chatProjectPickerQuery = searchInput.value;
+      chatProjectPickerUserId = null;
+      chatProjectPickerProjectId = null;
+      renderChatProjectPicker();
+    });
+    modal.addEventListener("click", (event) => {
+      const backToProjects = event.target.closest("[data-chat-project-picker-back]");
+      if (backToProjects) {
+        chatProjectPickerProjectId = null;
+        renderChatProjectPicker();
+        return;
+      }
+      const backToSearch = event.target.closest("[data-chat-project-picker-user-back]");
+      if (backToSearch) {
+        chatProjectPickerUserId = null;
+        renderChatProjectPicker();
+        return;
+      }
+      const userButton = event.target.closest("[data-chat-project-user]");
+      if (userButton) {
+        chatProjectPickerUserId = userButton.dataset.chatProjectUser;
+        renderChatProjectPicker();
+        return;
+      }
+      const projectButton = event.target.closest("[data-chat-project-select]");
+      if (projectButton) {
+        chatProjectPickerProjectId = projectButton.dataset.chatProjectSelect;
+        renderChatProjectPicker();
+        return;
+      }
+      const imageButton = event.target.closest("[data-chat-project-image]");
+      if (!imageButton) return;
+      const project = state.projects.find((item) => item.id === chatProjectPickerProjectId);
+      if (!project) {
+        showToast("Aquest treball ja no està disponible.");
+        closeModal("modal-chat-project-picker");
+        return;
+      }
+      const imageId = imageButton.dataset.chatProjectImage;
+      const galleryImage =
+        imageId === "cover"
+          ? null
+          : (Array.isArray(project.mediaImages) ? project.mediaImages : []).find(
+              (item) => item?.id === imageId && item.src
+            );
+      if (imageId !== "cover" && !galleryImage) {
+        showToast("Aquesta imatge ja no està disponible.");
+        renderChatProjectPicker();
+        return;
+      }
+      pendingMessageConversationId = ui.activeConversationId;
+      pendingMessageReference = {
+        id: project.id,
+        label: project.title || "Projecte",
+        mediaImageId: imageId,
+        mediaImageLabel: imageId === "cover" ? "Portada" : galleryImage.name || "Imatge del projecte"
+      };
+      closeModal("modal-chat-project-picker");
+      renderMessagesView();
+      document.getElementById("chat-message-input")?.focus();
+    });
+  }
+
   function getConversationMessagesMarkup(messages, currentUser, showTypingIndicator = false, typingAt = 0) {
     const messageMarkup = messages
       .map((message) => {
         const isOutgoing = message.senderId === currentUser.id;
+        const attachments = Array.isArray(message.attachments) ? message.attachments : [];
         return `
-          <div class="msg-bubble ${isOutgoing ? "outgoing" : "incoming"}">
-            ${
-              message.ref
-                ? `<div class="msg-context-ref" ${message.ref.id ? `data-open-project="${escapeHtml(message.ref.id)}"` : ""} ${
-                    message.ref.commentId ? `data-open-project-comment="${escapeHtml(message.ref.commentId)}"` : ""
-                  }>&#128206; ${userContentMarkup(message.ref.label)}</div>`
-                : ""
-            }
-            ${
-              message.ref?.mediaImageId
-                ? `<button type="button" class="msg-context-photo-ref" data-open-project-photo="${escapeHtml(message.ref.mediaImageId)}" data-project-id="${escapeHtml(message.ref.id)}">&#128247; Foto: ${escapeHtml(message.ref.mediaImageLabel || "Fotografia del projecte")}</button>`
-                : ""
-            }
-            <div>${userContentMarkup(message.text)}</div>
+          <div class="msg-row ${isOutgoing ? "outgoing" : "incoming"}">
+            <div class="msg-bubble ${isOutgoing ? "outgoing" : "incoming"}">
+              ${
+                message.ref
+                  ? `<div class="msg-context-ref" ${message.ref.id ? `data-open-project="${escapeHtml(message.ref.id)}"` : ""} ${
+                      message.ref.commentId ? `data-open-project-comment="${escapeHtml(message.ref.commentId)}"` : ""
+                    }>&#128206; ${userContentMarkup(message.ref.label)}</div>`
+                  : ""
+              }
+              ${
+                message.ref?.mediaImageId
+                  ? `<button type="button" class="msg-context-photo-ref" data-open-project-photo="${escapeHtml(message.ref.mediaImageId)}" data-project-id="${escapeHtml(message.ref.id)}">&#128247; Foto: ${escapeHtml(message.ref.mediaImageLabel || "Fotografia del projecte")}</button>`
+                  : ""
+              }
+              ${
+                message.text
+                  ? `<div>${userContentMarkup(message.text)}</div>`
+                  : ""
+              }
+              ${
+                attachments.length
+                  ? `<div class="chat-message-attachments">
+                      ${attachments
+                        .map((attachment) => {
+                          const url = getSafeChatAttachmentUrl(attachment?.url);
+                          const name = typeof attachment?.name === "string" ? attachment.name : "Fitxer adjunt";
+                          if (!url) {
+                            return `<span class="chat-message-file">${escapeHtml(name)} · No disponible</span>`;
+                          }
+                          if (typeof attachment.contentType === "string" && attachment.contentType.startsWith("image/")) {
+                            return `<a class="chat-message-image" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
+                              <img src="${escapeHtml(url)}" alt="${escapeHtml(name)}" loading="lazy" />
+                              <span>${escapeHtml(name)}</span>
+                            </a>`;
+                          }
+                          return `<a class="chat-message-file" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">
+                            <span aria-hidden="true">📎</span>
+                            <span>${escapeHtml(name)}</span>
+                            <small>${formatChatFileSize(Number(attachment.size) || 0)}</small>
+                          </a>`;
+                        })
+                        .join("")}
+                    </div>`
+                  : ""
+              }
+            </div>
             <span class="msg-time">${escapeHtml(message.timestamp)}</span>
           </div>
         `;
@@ -3341,26 +4571,36 @@ import {
 
     updateConversationArchiveToggle();
     const myConvs = getVisibleConversations(currentUser);
+    const activeConv = myConvs.find((conversation) => conversation.id === ui.activeConversationId) || myConvs[0];
+    if (activeConv) ui.activeConversationId = activeConv.id;
 
     listContainer.innerHTML = getConversationListMarkup(myConvs, currentUser, filterQ);
     bindConversationList(listContainer);
 
-    const selectedConversationId = ui.activeConversationId;
-    const activeConv = myConvs.find((c) => c.id === selectedConversationId) || myConvs[0];
     if (!activeConv) {
       ui.activeConversationId = null;
+      pendingMessageConversationId = null;
+      pendingMessageReference = null;
+      pendingMessageFiles = [];
       document.getElementById("chat-shell").classList.remove("mobile-thread-open");
       mainPane.innerHTML = `<div class="chat-empty-placeholder"><p>${showArchivedConversations ? "No hi ha xats arxivats." : "Cerca un usuari per iniciar un xat."}</p></div>`;
       return;
     }
 
     ui.activeConversationId = activeConv.id;
+    if (pendingMessageConversationId && pendingMessageConversationId !== activeConv.id) {
+      pendingMessageReference = null;
+      pendingMessageFiles = [];
+    }
+    pendingMessageConversationId = activeConv.id;
     if (mainPane.getClientRects().length > 0) {
       void markConversationMessagesRead(activeConv, currentUser.id);
       void markMessageNotificationsAsRead(activeConv.id, currentUser.id);
     }
-    const otherId = activeConv.participantIds.find((id) => id !== currentUser.id);
-    const other = getStudentById(otherId);
+    const other = getConversationCounterpart(activeConv, currentUser.id);
+    const isOtherDeleted = activeConv.deletedParticipantIds?.includes(other.id) === true;
+    const isComposerDisabled = isOtherDeleted || sendingMessageConversationIds.has(activeConv.id);
+    const otherId = other.id;
     const messages = Array.isArray(activeConv.messages) ? activeConv.messages : [];
     const otherTypingAt = Number(activeConv.typingUsers?.[otherId] || 0);
     const isOtherTyping = otherTypingAt > 0 && Date.now() - otherTypingAt < 5000;
@@ -3369,13 +4609,26 @@ import {
       <div class="chat-header">
         <div class="chat-user-header">
           <button type="button" class="chip-action-btn mobile-chat-back" id="mobile-chat-back-btn">&larr;</button>
-          <img src="${escapeHtml(other.avatar)}" alt="${escapeHtml(other.name)}" class="nav-avatar" />
-          <div class="chat-user-heading">
-            <strong style="display:block;font-size:14px;">${escapeHtml(other.name)}</strong>
-            <span style="font-size: 11.5px;color:var(--text-secondary);">${escapeHtml(other.year)} · ${escapeHtml(other.email)}</span>
-          </div>
+          ${
+            isOtherDeleted
+              ? `<img src="${escapeHtml(other.avatar)}" alt="${escapeHtml(other.name)}" class="nav-avatar" />`
+              : `<button type="button" class="chat-profile-avatar-link" data-open-profile="${escapeHtml(other.id)}" aria-label="Obrir perfil de ${escapeHtml(other.name)}">
+                  <img src="${escapeHtml(other.avatar)}" alt="" class="nav-avatar" />
+                </button>`
+          }
+          ${
+            isOtherDeleted
+              ? `<div class="chat-user-heading">
+                  <strong>${escapeHtml(other.name)}</strong>
+                  <span>${escapeHtml(other.year)} · ${escapeHtml(other.email)}</span>
+                </div>`
+              : `<button type="button" class="chat-user-heading chat-profile-info-link" data-open-profile="${escapeHtml(other.id)}">
+                  <strong>${escapeHtml(other.name)}</strong>
+                  <span>${escapeHtml(other.year)} · ${escapeHtml(other.email)}</span>
+                </button>`
+          }
         </div>
-        <button type="button" class="chip-action-btn" data-open-profile="${other.id}">Veure portafoli</button>
+        ${isOtherDeleted ? "" : `<button type="button" class="chip-action-btn" data-open-profile="${other.id}">Veure portafoli</button>`}
       </div>
 
       <div class="chat-messages-scroll" id="chat-messages-scroll">
@@ -3384,7 +4637,7 @@ import {
 
       ${
         pendingMessageReference
-          ? `<div id="pending-message-reference" style="padding:8px 16px;background: var(--bg-subtle); font-size:12px;display: flex; justify-content:space-between; align-items:center;">
+          ? `<div id="pending-message-reference" class="chat-pending-reference">
               <span>Referència adjunta: <strong>${escapeHtml(pendingMessageReference.label)}</strong>${
               pendingMessageReference.mediaImageLabel ? ` · Foto: ${escapeHtml(pendingMessageReference.mediaImageLabel)}` : ""
             }</span>
@@ -3392,10 +4645,32 @@ import {
             </div>`
           : ""
       }
+      ${
+        pendingMessageFiles.length
+          ? `<div class="chat-pending-attachments">
+              ${pendingMessageFiles
+                .map(
+                  (file, index) => `<div class="chat-pending-file">
+                    <span>${escapeHtml(file.name)} <small>${formatChatFileSize(file.size)}</small></span>
+                    <button type="button" class="text-link-btn" data-remove-chat-file="${index}" aria-label="Treure ${escapeHtml(file.name)}">&times;</button>
+                  </div>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
 
       <form class="chat-input-bar" id="send-chat-form">
-        <input type="text" id="chat-message-input" data-conversation-id="${escapeHtml(activeConv.id)}" placeholder="Escriu un missatge a ${escapeHtml(other.name)}..." required autocomplete="off" />
-        <button type="submit" class="btn-primary">Enviar</button>
+        <div class="chat-attachment-control">
+          <button type="button" class="chat-attachment-trigger" id="chat-attachment-trigger" aria-label="Afegir adjunt" aria-expanded="false" aria-haspopup="menu" ${isComposerDisabled ? "disabled" : ""}>+</button>
+          <div class="chat-attachment-menu hidden" id="chat-attachment-menu" role="menu">
+            <button type="button" role="menuitem" id="chat-choose-files" ${isComposerDisabled ? "disabled" : ""}>Imatges o fitxers</button>
+            <button type="button" role="menuitem" id="chat-choose-project-reference" ${isComposerDisabled ? "disabled" : ""}>Referenciar una publicació</button>
+          </div>
+          <input type="file" id="chat-file-input" class="hidden" multiple ${isComposerDisabled ? "disabled" : ""} />
+        </div>
+        <input type="text" id="chat-message-input" data-conversation-id="${escapeHtml(activeConv.id)}" placeholder="${isOtherDeleted ? "Aquest compte s'ha eliminat" : `Escriu un missatge a ${escapeHtml(other.name)}...`}" ${isComposerDisabled ? "disabled" : ""} autocomplete="off" />
+        <button type="submit" class="btn-primary" ${isComposerDisabled ? "disabled" : ""}>Enviar</button>
       </form>
     `;
     if (isOtherTyping) scheduleTypingIndicatorExpiry(activeConv.id, otherTypingAt);
@@ -3416,6 +4691,58 @@ import {
         stopTypingIndicator(activeConv.id, currentUser.id);
       }
     });
+    const composerForm = document.getElementById("send-chat-form");
+    const attachmentMenu = document.getElementById("chat-attachment-menu");
+    const attachmentTrigger = document.getElementById("chat-attachment-trigger");
+    const fileInput = document.getElementById("chat-file-input");
+    attachmentTrigger.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const willOpen = attachmentMenu.classList.contains("hidden");
+      attachmentMenu.classList.toggle("hidden", !willOpen);
+      attachmentTrigger.setAttribute("aria-expanded", String(willOpen));
+    });
+    composerForm.addEventListener("click", (event) => {
+      if (event.target.closest(".chat-attachment-control")) return;
+      attachmentMenu.classList.add("hidden");
+      attachmentTrigger.setAttribute("aria-expanded", "false");
+    });
+    document.getElementById("chat-choose-files").addEventListener("click", () => {
+      attachmentMenu.classList.add("hidden");
+      attachmentTrigger.setAttribute("aria-expanded", "false");
+      fileInput.click();
+    });
+    document.getElementById("chat-choose-project-reference").addEventListener("click", () => {
+      attachmentMenu.classList.add("hidden");
+      attachmentTrigger.setAttribute("aria-expanded", "false");
+      openChatProjectPicker(other.id);
+    });
+    fileInput.addEventListener("change", () => {
+      const selectedFiles = Array.from(fileInput.files || []);
+      const acceptedFiles = [];
+      selectedFiles.forEach((file) => {
+        if (file.size === 0) {
+          showToast(`El fitxer ${file.name} és buit i no s'ha afegit.`);
+        } else if (file.size > MAX_CHAT_ATTACHMENT_SIZE) {
+          showToast(`${file.name} supera el límit de 20 MB.`);
+        } else if (pendingMessageFiles.length + acceptedFiles.length >= MAX_CHAT_ATTACHMENTS_PER_MESSAGE) {
+          showToast("Pots adjuntar fins a 5 fitxers per missatge.");
+        } else {
+          acceptedFiles.push(file);
+        }
+      });
+      if (acceptedFiles.length) {
+        pendingMessageConversationId = activeConv.id;
+        pendingMessageFiles = [...pendingMessageFiles, ...acceptedFiles];
+        renderMessagesView();
+      }
+      fileInput.value = "";
+    });
+    composerForm.querySelectorAll("[data-remove-chat-file]").forEach((button) => {
+      button.addEventListener("click", () => {
+        pendingMessageFiles = pendingMessageFiles.filter((_, index) => index !== Number(button.dataset.removeChatFile));
+        renderMessagesView();
+      });
+    });
     const backBtn = document.getElementById("mobile-chat-back-btn");
     if (backBtn) {
       backBtn.addEventListener("click", () => {
@@ -3427,6 +4754,7 @@ import {
     if (clearRef) {
       clearRef.addEventListener("click", () => {
         pendingMessageReference = null;
+        pendingMessageConversationId = activeConv.id;
         renderMessagesView();
       });
     }
@@ -3445,17 +4773,55 @@ import {
       e.preventDefault();
       const input = document.getElementById("chat-message-input");
       const text = input.value.trim();
-      if (!text) return;
+      const filesToSend = [...pendingMessageFiles];
+      const referenceToSend = pendingMessageReference ? { ...pendingMessageReference } : null;
+      if (sendingMessageConversationIds.has(activeConv.id) || (!text && !filesToSend.length && !referenceToSend)) return;
 
       const now = new Date();
+      const sentAt = now.getTime();
       const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      sendingMessageConversationIds.add(activeConv.id);
+      e.currentTarget.querySelectorAll("input, button").forEach((control) => {
+        control.disabled = true;
+      });
+      const uploadedAttachments = [];
+      try {
+        for (const file of filesToSend) {
+          const fileId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const storagePath = `chat-attachments/${activeConv.id}/${currentUser.id}/${fileId}`;
+          const storageRef = ref(storage, storagePath);
+          await uploadBytes(storageRef, file, {
+            contentType: file.type || "application/octet-stream"
+          });
+          const uploadedAttachment = {
+            id: fileId,
+            name: file.name,
+            contentType: file.type || "application/octet-stream",
+            size: file.size,
+            storagePath,
+            url: ""
+          };
+          uploadedAttachments.push(uploadedAttachment);
+          uploadedAttachment.url = await getDownloadURL(storageRef);
+        }
+      } catch (error) {
+        console.error("No s'han pogut pujar els fitxers del missatge:", error);
+        await deleteUploadedChatAttachments(uploadedAttachments);
+        sendingMessageConversationIds.delete(activeConv.id);
+        if (ui.activeConversationId === activeConv.id) renderMessagesView();
+        showToast("No s'han pogut adjuntar els fitxers. Torna-ho a provar.");
+        return;
+      }
+
       const newMessage = {
         id: "m-" + Date.now(),
         senderId: currentUser.id,
         readBy: [currentUser.id],
         text,
-        ref: pendingMessageReference,
-        timestamp: timeStr
+        ref: referenceToSend,
+        ...(uploadedAttachments.length ? { attachments: uploadedAttachments } : {}),
+        timestamp: timeStr,
+        sentAt
       };
       const conversationRef = doc(db, "conversations", activeConv.id);
       let shouldNotifyOtherUser = true;
@@ -3469,6 +4835,7 @@ import {
           const currentMessages = Array.isArray(currentConversation.messages) ? currentConversation.messages : [];
           transaction.update(conversationRef, {
             messages: [...currentMessages, newMessage],
+            lastMessageAt: sentAt,
             [`typingUsers.${currentUser.id}`]: deleteField(),
             hiddenFor: arrayRemove(other.id),
             archivedFor: arrayRemove(other.id)
@@ -3477,15 +4844,29 @@ import {
         });
       } catch (error) {
         console.warn("Error enviant el missatge privat:", error);
-        showToast("No s'ha pogut enviar el missatge. El text es conserva.");
+        await deleteUploadedChatAttachments(uploadedAttachments);
+        sendingMessageConversationIds.delete(activeConv.id);
+        if (ui.activeConversationId === activeConv.id) renderMessagesView();
+        showToast("No s'ha pogut enviar el missatge. El text i els adjunts es conserven.");
         return;
       }
 
-      pendingMessageReference = null;
+      const cachedConversation = state.conversations.find((conversation) => conversation.id === activeConv.id);
+      if (cachedConversation) {
+        const cachedMessages = Array.isArray(cachedConversation.messages) ? cachedConversation.messages : [];
+        if (!cachedMessages.some((message) => message.id === newMessage.id)) {
+          cachedConversation.messages = [...cachedMessages, newMessage];
+        }
+      }
+      if (pendingMessageConversationId === activeConv.id) {
+        pendingMessageReference = null;
+        pendingMessageFiles = [];
+      }
       conversationDrafts.set(activeConv.id, "");
       clearLocalTypingState(activeConv.id);
       input.value = "";
-      document.getElementById("pending-message-reference")?.remove();
+      sendingMessageConversationIds.delete(activeConv.id);
+      if (ui.activeConversationId === activeConv.id) renderMessagesView();
       if (shouldNotifyOtherUser) {
         try {
           await pushNotification(other.id, `Nou missatge privat de ${currentUser.name}`, "messages", activeConv.id);
@@ -3635,6 +5016,98 @@ import {
     }).join("");
   }
 
+  function getProfileCommentTimestamp(comment) {
+    const value = comment.createdTimestamp ?? comment.createdAt;
+    if (typeof value === "number") return value;
+    if (value instanceof Date) return value.getTime();
+    if (value && typeof value.toMillis === "function") return value.toMillis();
+    if (value && typeof value.toDate === "function") return value.toDate().getTime();
+    const timestamp = new Date(value || "").getTime();
+    return Number.isFinite(timestamp) ? timestamp : 0;
+  }
+
+  function openProfileDetailsModal(student, detailType) {
+    const content = document.getElementById("profile-details-content");
+    const title = document.getElementById("profile-details-title");
+    const allComments = state.comments
+      .filter((comment) => comment.authorId === student.id)
+      .sort((a, b) => getProfileCommentTimestamp(b) - getProfileCommentTimestamp(a));
+    const detailOptions = {
+      comments: {
+        title: `Comentaris de ${student.name}`,
+        comments: allComments
+      },
+      useful: {
+        title: "Comentaris destacats",
+        comments: allComments.filter((comment) => Number(comment.usefulnessRating) >= 4)
+      },
+      seconded: {
+        title: "Comentaris amb acords",
+        comments: allComments.filter(
+          (comment) => Array.isArray(comment.secondedBy) && comment.secondedBy.length > 0
+        )
+      }
+    };
+    const details = detailOptions[detailType];
+    if (!details) return;
+
+    title.textContent = details.title;
+    content.innerHTML = details.comments.length
+      ? details.comments
+          .map((comment) => {
+            const project = state.projects.find((item) => item.id === comment.projectId);
+            const projectIsDeleted = !project || Boolean(project.deletedAt);
+            const projectTitle = projectIsDeleted
+              ? "Projecte eliminat"
+              : project.title || "Projecte sense títol";
+            const secondedCount = Array.isArray(comment.secondedBy) ? comment.secondedBy.length : 0;
+            return `
+              <button
+                type="button"
+                class="profile-detail-item"
+                data-profile-detail-project="${escapeHtml(comment.projectId || "")}"
+                data-profile-detail-comment="${escapeHtml(comment.id)}"
+                aria-label="Obrir ${escapeHtml(projectTitle)}"
+              >
+                <span class="profile-detail-item-heading">
+                  <strong>${escapeHtml(projectTitle)}</strong>
+                  ${detailType === "useful" ? `<small>Feedback destacat · ${Number(comment.usefulnessRating)} estrelles</small>` : ""}
+                  ${detailType === "seconded" ? `<small>${secondedCount} ${secondedCount === 1 ? "acord" : "acords"}</small>` : ""}
+                </span>
+                <span class="profile-detail-item-text">${userContentMarkup(comment.text || "Comentari sense text")}</span>
+              </button>
+            `;
+          })
+          .join("")
+      : `<p class="profile-details-empty">Encara no hi ha detalls per mostrar.</p>`;
+
+    content.querySelectorAll("[data-profile-detail-project]").forEach((item) => {
+      item.addEventListener("click", () => {
+        const projectId = item.dataset.profileDetailProject;
+        const commentId = item.dataset.profileDetailComment;
+        const project = state.projects.find((entry) => entry.id === projectId);
+        if (!project || project.deletedAt) {
+          showToast("Projecte eliminat");
+          return;
+        }
+
+        closeModal("modal-profile-details");
+        navigateTo("project", projectId, { scrollToTop: false });
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const commentElement = document.getElementById(`project-comment-${commentId}`);
+            if (!commentElement) return;
+            commentElement.scrollIntoView({ behavior: "smooth", block: "center" });
+            commentElement.classList.add("reference-highlight");
+            setTimeout(() => commentElement.classList.remove("reference-highlight"), 2200);
+          });
+        });
+      });
+    });
+
+    openModal("modal-profile-details");
+  }
+
   function renderProfileView() {
     const container = document.getElementById("view-profile");
     const student = getStudentById(ui.activeProfileId || state.currentUserId);
@@ -3643,6 +5116,7 @@ import {
       (project) =>
         isProjectParticipant(project, student.id) &&
         !project.archived &&
+        !project.deletedAt &&
         !isProjectHiddenFromPortfolio(project, student.id)
     );
     const studentSubjects = student.interests || [];
@@ -3717,13 +5191,21 @@ import {
         </div>
 
         <div class="stats-strip">
-          <div class="stat-box"><strong>${studentProjects.length}</strong><span>Projectes al portafoli</span></div>
-          <div class="stat-box"><strong>${student.commentsCount || 0}</strong><span>Comentaris fets</span></div>
-          <div class="stat-box"><strong>${student.usefulCommentsCount || 0}</strong><span>Valorats molt útils</span></div>
-          <div class="stat-box"><strong>${student.secondedCount || 0}</strong><span>Cops secundat</span></div>
+          <button type="button" class="stat-box profile-stat-trigger" data-profile-projects aria-label="Anar als projectes del perfil">
+            <strong>${studentProjects.length}</strong><span>Projectes al portafoli</span>
+          </button>
+          <button type="button" class="stat-box profile-stat-trigger" data-profile-stat="comments">
+            <strong>${student.commentsCount || 0}</strong><span>Comentaris fets</span>
+          </button>
+          <button type="button" class="stat-box profile-stat-trigger" data-profile-stat="useful">
+            <strong>${student.usefulCommentsCount || 0}</strong><span>Valorats molt útils</span>
+          </button>
+          <button type="button" class="stat-box profile-stat-trigger" data-profile-stat="seconded">
+            <strong>${student.secondedCount || 0}</strong><span>Acords rebuts</span>
+          </button>
         </div>
 
-        <h2 style="font-size:18px;margin-bottom:14px;">Portafoli de projectes</h2>
+        <h2 id="profile-projects" style="font-size:18px;margin-bottom:14px;">Portafoli de projectes</h2>
         <div class="masonry-container" style="padding:0;">
           ${studentProjects
             .map(
@@ -3738,9 +5220,9 @@ import {
                           (student.name || "").trim().toLocaleLowerCase())
                   )?.role;
                 return `
-                  <article class="masonry-card ${proj.aspect || "span-portrait"} ${isProjectCoverFramed(proj) ? "framed-cover" : ""}" data-open-project="${escapeHtml(proj.id)}">
-                    <img src="${escapeHtml(proj.cover)}" alt="${escapeHtml(proj.title)}" />
-                    <div class="card-overlay" style="opacity:1;">
+                  <article class="masonry-card ${proj.aspect || "span-portrait"} ${isProjectCoverFramed(proj) ? "framed-cover" : ""}" tabindex="0" role="button" aria-label="Obrir projecte ${escapeHtml(proj.title)}" data-open-project="${escapeHtml(proj.id)}">
+                    <img src="${escapeHtml(proj.cover)}" alt="${escapeHtml(proj.title)}" loading="lazy" />
+                    <div class="card-overlay">
                       <div class="overlay-top"><span class="overlay-badge">${escapeHtml(proj.category)}</span></div>
                       <div class="overlay-bottom">
                         <h3>${userContentMarkup(proj.title)}</h3>
@@ -3773,6 +5255,14 @@ import {
     if (rankingLink) {
       rankingLink.addEventListener("click", () => navigateTo("leaderboard"));
     }
+
+    container.querySelectorAll("[data-profile-stat]").forEach((button) => {
+      button.addEventListener("click", () => openProfileDetailsModal(student, button.dataset.profileStat));
+    });
+
+    container.querySelector("[data-profile-projects]")?.addEventListener("click", () => {
+      document.getElementById("profile-projects")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
 
     container.querySelectorAll(".subject-tag").forEach((tag) => {
       tag.addEventListener("click", () => openSubjectModal(tag.dataset.subject));
@@ -3877,7 +5367,23 @@ import {
   // =========================================================================
   // 11. NOTIFICACIONS I POPOVERS
   // =========================================================================
+  function getNotificationPreferenceKey(linkType) {
+    return {
+      messages: "messages",
+      project: "projects",
+      positions: "positions"
+    }[linkType];
+  }
+
+  function isNotificationEnabled(user, linkType) {
+    const preferenceKey = getNotificationPreferenceKey(linkType);
+    return !preferenceKey || user.notificationPreferences?.[preferenceKey] !== false;
+  }
+
   async function pushNotification(userId, text, linkType, linkId) {
+    const recipient = state.students.find((student) => student.id === userId);
+    if (recipient && !isNotificationEnabled(recipient, linkType)) return;
+
     const id = "not-" + Date.now() + Math.random().toString(36).slice(2, 5);
     await setDoc(doc(db, "notifications", id), {
       id,
@@ -3890,9 +5396,438 @@ import {
     });
   }
 
+  function renderSettingsNotificationPreferences() {
+    const currentUser = getCurrentUser();
+    document.querySelectorAll("[data-notification-preference]").forEach((input) => {
+      const key = input.dataset.notificationPreference;
+      input.checked = currentUser.notificationPreferences?.[key] !== false;
+    });
+  }
+
+  async function saveNotificationPreference(input) {
+    const currentUser = getCurrentUser();
+    const key = input.dataset.notificationPreference;
+    if (!key || !currentUser.id || currentUser.id === "guest") return;
+
+    const previousValue = currentUser.notificationPreferences?.[key] !== false;
+    try {
+      await updateDoc(doc(db, "students", currentUser.id), {
+        [`notificationPreferences.${key}`]: input.checked
+      });
+      const updatedPreferences = {
+        ...(currentUser.notificationPreferences || {}),
+        [key]: input.checked
+      };
+      currentUser.notificationPreferences = updatedPreferences;
+      if (state.currentUserProfile?.id === currentUser.id) {
+        state.currentUserProfile.notificationPreferences = updatedPreferences;
+      }
+      updateHeaderChrome();
+      showToast("Preferència de notificacions actualitzada.");
+    } catch (error) {
+      input.checked = previousValue;
+      console.error("No s'ha pogut desar la preferència de notificacions:", error);
+      showToast("No s'ha pogut desar la preferència. Torna-ho a provar.");
+    }
+  }
+
+  function openSettingsModal() {
+    renderSettingsNotificationPreferences();
+    document.getElementById("delete-account-form")?.reset();
+    document.getElementById("settings-delete-confirm")?.classList.add("hidden");
+    document.getElementById("delete-account-error")?.classList.add("hidden");
+    document.getElementById("settings-delete-submit").disabled = true;
+    openModal("modal-settings");
+    renderProjectDeletionSettings();
+  }
+
+  function formatProjectDeletionDate(value) {
+    const date = value && typeof value.toDate === "function" ? value.toDate() : new Date(value || "");
+    if (!Number.isFinite(date.getTime())) return "Data no disponible";
+    return new Intl.DateTimeFormat("ca-ES", { dateStyle: "medium", timeStyle: "short" }).format(date);
+  }
+
+  function renderProjectDeletionSettings() {
+    const list = document.getElementById("settings-removed-projects-list");
+    if (!list) return;
+
+    const currentUser = getCurrentUser();
+    const removedProjects = state.projects
+      .filter((project) => project.deletedAt && isProjectParticipant(project, currentUser.id))
+      .sort((a, b) => {
+        const toMillis = (value) => value && typeof value.toDate === "function"
+          ? value.toDate().getTime()
+          : new Date(value || "").getTime();
+        return toMillis(b.deletedAt) - toMillis(a.deletedAt);
+      });
+
+    list.innerHTML = removedProjects.length
+      ? removedProjects.map((project) => {
+          const claim = state.projectDeletionClaims.find((item) => item.projectId === project.id);
+          return `
+            <article class="settings-removed-project">
+              <div class="settings-removed-project-heading">
+                <h4>${escapeHtml(project.title || "Projecte sense títol")}</h4>
+                <button type="button" class="btn-secondary-pill" data-open-project="${escapeHtml(project.id)}" data-close-modal="modal-settings">Obrir fitxa</button>
+              </div>
+              <dl class="settings-removed-project-details">
+                <div><dt>Eliminat el</dt><dd>${escapeHtml(formatProjectDeletionDate(project.deletedAt))}</dd></div>
+                <div><dt>Eliminat per</dt><dd>${escapeHtml(project.deletedByName || "Administració")}</dd></div>
+                <div class="settings-removed-project-reason"><dt>Motiu</dt><dd>${escapeHtml(project.deletionReason || "No s'ha indicat cap motiu.")}</dd></div>
+              </dl>
+              ${
+                claim
+                  ? `<p class="settings-claim-status">Reclamació enviada · ${escapeHtml(formatProjectDeletionDate(claim.createdAt))}</p>`
+                  : `<form class="settings-deletion-claim-form" data-project-deletion-claim="${escapeHtml(project.id)}">
+                      <label for="deletion-claim-${escapeHtml(project.id)}">Presentar una reclamació</label>
+                      <textarea id="deletion-claim-${escapeHtml(project.id)}" name="message" rows="3" maxlength="2000" minlength="10" required placeholder="Explica per què demanes revisar aquesta retirada (mínim 10 caràcters)."></textarea>
+                      <button type="submit" class="btn-secondary-pill">Enviar reclamació</button>
+                    </form>`
+              }
+            </article>
+          `;
+        }).join("")
+      : `<p class="settings-section-description">No tens cap publicació retirada.</p>`;
+
+    const claimsSection = document.getElementById("settings-deletion-claims-section");
+    const claimsList = document.getElementById("settings-deletion-claims-list");
+    if (!claimsSection || !claimsList) return;
+    claimsSection.classList.toggle("hidden", !isSuggestionManager());
+    if (!isSuggestionManager()) return;
+
+    claimsList.innerHTML = state.adminProjectDeletionClaims.length
+      ? state.adminProjectDeletionClaims.map((claim) => {
+          const project = state.projects.find((item) => item.id === claim.projectId);
+          return `
+            <article class="settings-removed-project">
+              <div class="settings-removed-project-heading">
+                <h4>${escapeHtml(claim.projectTitle || project?.title || "Projecte no disponible")}</h4>
+                ${
+                  project
+                    ? `<button type="button" class="btn-secondary-pill" data-open-project="${escapeHtml(project.id)}" data-close-modal="modal-settings">Obrir fitxa</button>`
+                    : ""
+                }
+              </div>
+              <p class="settings-claim-author">${escapeHtml(claim.claimantName || "Usuari/ària")} · ${escapeHtml(formatProjectDeletionDate(claim.createdAt))}</p>
+              <p class="settings-claim-message">${escapeHtml(claim.message || "")}</p>
+            </article>
+          `;
+        }).join("")
+      : `<p class="settings-section-description">No hi ha reclamacions pendents.</p>`;
+  }
+
+  async function submitProjectDeletionClaim(event) {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || !form.matches("[data-project-deletion-claim]")) return;
+    event.preventDefault();
+
+    const projectId = form.dataset.projectDeletionClaim;
+    const project = state.projects.find((item) => item.id === projectId);
+    const currentUser = getCurrentUser();
+    const message = new FormData(form).get("message")?.toString().trim() || "";
+    if (!project?.deletedAt || !isProjectParticipant(project, currentUser.id)) {
+      showToast("No pots reclamar aquesta publicació.");
+      return;
+    }
+    if (message.length < 10) {
+      showToast("Explica la reclamació amb almenys 10 caràcters.");
+      return;
+    }
+    if (state.projectDeletionClaims.some((claim) => claim.projectId === projectId)) {
+      showToast("Ja has enviat una reclamació per a aquesta publicació.");
+      return;
+    }
+
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
+    button.textContent = "Enviant...";
+    try {
+      const claimId = `${projectId}_${currentUser.id}`;
+      const claim = {
+        projectId,
+        projectTitle: project.title || "Projecte sense títol",
+        claimantId: currentUser.id,
+        claimantName: currentUser.name,
+        message,
+        status: "pending",
+        createdAt: serverTimestamp()
+      };
+      await setDoc(doc(db, "projectDeletionClaims", claimId), claim);
+      state.projectDeletionClaims.push({ id: claimId, ...claim, createdAt: new Date() });
+      renderProjectDeletionSettings();
+
+      const managerNotifications = await Promise.allSettled(
+        [...SUGGESTION_MANAGER_IDS]
+          .filter((managerId) => managerId !== currentUser.id)
+          .map((managerId) =>
+            pushNotification(
+              managerId,
+              `${currentUser.name} ha reclamat la retirada de «${project.title}».`,
+              "project-claim",
+              projectId
+            )
+          )
+      );
+      const notificationFailures = managerNotifications.filter((result) => result.status === "rejected").length;
+      if (notificationFailures) {
+        console.error("La reclamació s'ha desat, però no s'han pogut enviar tots els avisos als administradors.");
+        showToast("Reclamació enviada; no s'han pogut avisar tots els administradors.");
+      } else {
+        showToast("Reclamació enviada als administradors.");
+      }
+    } catch (error) {
+      console.error("No s'ha pogut enviar la reclamació:", error);
+      showToast("No s'ha pogut enviar la reclamació. Torna-ho a provar.");
+      button.disabled = false;
+      button.textContent = "Enviar reclamació";
+    }
+  }
+
+  async function deleteStorageAsset(url) {
+    try {
+      await deleteObject(ref(storage, url));
+    } catch (error) {
+      if (error.code === "storage/object-not-found") return;
+      throw error;
+    }
+  }
+
+  async function deleteCurrentAccount(password) {
+    const authUser = auth.currentUser;
+    if (!authUser || authUser.uid !== state.currentUserId || !authUser.email) {
+      throw new Error("No s'ha pogut verificar la sessió actual. Torna a iniciar sessió.");
+    }
+
+    const credential = EmailAuthProvider.credential(authUser.email, password);
+    await reauthenticateWithCredential(authUser, credential);
+
+    const [
+      studentsSnapshot,
+      projectsSnapshot,
+      commentsSnapshot,
+      positionsSnapshot,
+      conversationsSnapshot,
+      notificationsSnapshot,
+      pointsSnapshot,
+      suggestionsSnapshot,
+      deletionClaimsSnapshot
+    ] = await Promise.all([
+      getDocs(collection(db, "students")),
+      getDocs(collection(db, "projects")),
+      getDocs(collection(db, "comments")),
+      getDocs(collection(db, "positions")),
+      getDocs(query(collection(db, "conversations"), where("participantIds", "array-contains", authUser.uid))),
+      getDocs(query(collection(db, "notifications"), where("userId", "==", authUser.uid))),
+      getDocs(collection(db, "pointsLedger")),
+      getDocs(query(collection(db, "suggestions"), where("userId", "==", authUser.uid))),
+      getDocs(query(collection(db, "projectDeletionClaims"), where("claimantId", "==", authUser.uid)))
+    ]);
+
+    const uid = authUser.uid;
+    const currentUser = state.students.find((student) => student.id === uid) || state.currentUserProfile || {};
+    const studentDocuments = studentsSnapshot.docs.map((studentDoc) => ({
+      id: studentDoc.id,
+      ...studentDoc.data()
+    }));
+    const hasUniqueName = typeof currentUser.name === "string" &&
+      studentDocuments.filter((student) => student.id !== uid && student.name === currentUser.name).length === 0;
+    const projectDocuments = projectsSnapshot.docs.map((projectDoc) => ({
+      snapshot: projectDoc,
+      data: projectDoc.data()
+    }));
+    const ownedProjectIds = new Set(
+      projectDocuments.filter(({ data }) => data.ownerId === uid).map(({ snapshot }) => snapshot.id)
+    );
+    const ownedPositionIds = new Set(
+      positionsSnapshot.docs
+        .filter((positionDoc) => positionDoc.data().ownerId === uid)
+        .map((positionDoc) => positionDoc.id)
+    );
+    const conversationDocuments = conversationsSnapshot.docs.filter((conversationDoc) => {
+      const conversation = conversationDoc.data();
+      return (Array.isArray(conversation.participantIds) && conversation.participantIds.includes(uid)) ||
+        (Array.isArray(conversation.messages) && conversation.messages.some((message) => message.senderId === uid));
+    });
+    const conversationIds = new Set(conversationDocuments.map((conversationDoc) => conversationDoc.id));
+    const ownedProjects = projectDocuments.filter(({ data }) => data.ownerId === uid);
+    const ownedSuggestions = suggestionsSnapshot.docs;
+    const storageAssets = new Set();
+    const addStorageAsset = (value) => {
+      if (
+        typeof value === "string" &&
+        (
+          /^gs:\/\//i.test(value) ||
+          /^https:\/\/firebasestorage\.googleapis\.com\//i.test(value) ||
+          /^chat-attachments\/[^/]+\/[^/]+\/[^/]+$/.test(value)
+        )
+      ) {
+        storageAssets.add(value);
+      }
+    };
+
+    addStorageAsset(currentUser.avatar);
+    ownedProjects.forEach(({ data }) => {
+      addStorageAsset(data.cover);
+      (Array.isArray(data.mediaImages) ? data.mediaImages : []).forEach((image) => {
+        addStorageAsset(typeof image === "string" ? image : image?.src);
+      });
+    });
+    ownedSuggestions.forEach((suggestionDoc) => addStorageAsset(suggestionDoc.data().screenshot));
+    conversationDocuments.forEach((conversationDoc) => {
+      const messages = Array.isArray(conversationDoc.data().messages) ? conversationDoc.data().messages : [];
+      messages.forEach((message) => {
+        (Array.isArray(message.attachments) ? message.attachments : []).forEach((attachment) => {
+          addStorageAsset(attachment?.storagePath);
+        });
+      });
+    });
+
+    const storageResults = await Promise.allSettled([...storageAssets].map(deleteStorageAsset));
+    const storageFailure = storageResults.find((result) => result.status === "rejected");
+    if (storageFailure) {
+      console.error("No s'han pogut eliminar tots els fitxers del compte:", storageFailure.reason);
+      throw new Error("No s'ha pogut completar l'eliminació. Alguns fitxers poden haver-se eliminat; torna-ho a provar.");
+    }
+
+    const operations = [];
+    const deletedLedgerIds = new Set();
+    const secondedCountDecrements = new Map();
+    const pointDecrements = new Map();
+    const existingStudentIds = new Set(studentDocuments.map((student) => student.id));
+    const addDelete = (collectionName, documentId) => {
+      operations.push({ type: "delete", ref: doc(db, collectionName, documentId) });
+    };
+    const addUpdate = (collectionName, documentId, value) => {
+      operations.push({ type: "update", ref: doc(db, collectionName, documentId), value });
+    };
+
+    ownedProjects.forEach(({ snapshot }) => addDelete("projects", snapshot.id));
+
+    commentsSnapshot.docs.forEach((commentDoc) => {
+      const comment = commentDoc.data();
+      if (comment.authorId === uid || ownedProjectIds.has(comment.projectId)) {
+        addDelete("comments", commentDoc.id);
+        return;
+      }
+
+      const secondedBy = Array.isArray(comment.secondedBy) ? comment.secondedBy : [];
+      if (!secondedBy.includes(uid)) return;
+
+      addUpdate("comments", commentDoc.id, { secondedBy: secondedBy.filter((userId) => userId !== uid) });
+      if (comment.authorId && comment.authorId !== uid && existingStudentIds.has(comment.authorId)) {
+        secondedCountDecrements.set(
+          comment.authorId,
+          (secondedCountDecrements.get(comment.authorId) || 0) + 1
+        );
+        const action = `second-${commentDoc.id}-${uid}`;
+        pointsSnapshot.docs.forEach((ledgerDoc) => {
+          const ledger = ledgerDoc.data();
+          if (ledger.userId === comment.authorId && ledger.action === action) {
+            deletedLedgerIds.add(ledgerDoc.id);
+            pointDecrements.set(
+              comment.authorId,
+              (pointDecrements.get(comment.authorId) || 0) + Math.max(0, Number(ledger.points) || 0)
+            );
+          }
+        });
+      }
+    });
+
+    positionsSnapshot.docs.forEach((positionDoc) => {
+      const position = positionDoc.data();
+      if (position.ownerId === uid) {
+        addDelete("positions", positionDoc.id);
+        return;
+      }
+      const applications = Array.isArray(position.applications) ? position.applications : [];
+      if (applications.some((application) => application.applicantId === uid)) {
+        addUpdate("positions", positionDoc.id, {
+          applications: applications.filter((application) => application.applicantId !== uid)
+        });
+      }
+    });
+
+    conversationDocuments.forEach((conversationDoc) => {
+      const conversation = conversationDoc.data();
+      const messages = Array.isArray(conversation.messages) ? conversation.messages : [];
+      addUpdate("conversations", conversationDoc.id, {
+        messages: messages
+          .filter((message) => message.senderId !== uid)
+          .map((message) => ({
+            ...message,
+            readBy: Array.isArray(message.readBy) ? message.readBy.filter((userId) => userId !== uid) : []
+          })),
+        deletedParticipantIds: arrayUnion(uid),
+        hiddenFor: arrayRemove(uid),
+        archivedFor: arrayRemove(uid),
+        mutedFor: arrayRemove(uid),
+        [`typingUsers.${uid}`]: deleteField()
+      });
+    });
+
+    projectDocuments.forEach(({ snapshot, data }) => {
+      if (data.ownerId === uid || data.deletedAt) return;
+      const update = {};
+      if (Array.isArray(data.participantIds) && data.participantIds.includes(uid)) {
+        update.participantIds = data.participantIds.filter((participantId) => participantId !== uid);
+      }
+      if (Array.isArray(data.participants) && hasUniqueName && data.participants.includes(currentUser.name)) {
+        update.participants = data.participants.filter((name) => name !== currentUser.name);
+      }
+      if (Array.isArray(data.participantDetails)) {
+        const participantDetails = data.participantDetails.filter((participant) => {
+          if (!participant || typeof participant !== "object") {
+            return !(hasUniqueName && participant === currentUser.name);
+          }
+          return participant.id !== uid && !(hasUniqueName && participant.name === currentUser.name);
+        });
+        if (participantDetails.length !== data.participantDetails.length) {
+          update.participantDetails = participantDetails;
+        }
+      }
+      if (Object.keys(update).length) addUpdate("projects", snapshot.id, update);
+    });
+
+    notificationsSnapshot.docs.forEach((notificationDoc) => {
+      const notification = notificationDoc.data();
+      if (notification.userId === uid) addDelete("notifications", notificationDoc.id);
+    });
+
+    pointsSnapshot.docs.forEach((ledgerDoc) => {
+      if (ledgerDoc.data().userId === uid) deletedLedgerIds.add(ledgerDoc.id);
+    });
+    deletedLedgerIds.forEach((ledgerId) => addDelete("pointsLedger", ledgerId));
+    secondedCountDecrements.forEach((count, studentId) => {
+      addUpdate("students", studentId, {
+        secondedCount: increment(-count),
+        ...(pointDecrements.has(studentId) ? { points: increment(-pointDecrements.get(studentId)) } : {})
+      });
+    });
+    ownedSuggestions.forEach((suggestionDoc) => addDelete("suggestions", suggestionDoc.id));
+    deletionClaimsSnapshot.docs.forEach((claimDoc) => addDelete("projectDeletionClaims", claimDoc.id));
+    addDelete("students", uid);
+
+    for (let offset = 0; offset < operations.length; offset += 450) {
+      const batch = writeBatch(db);
+      operations.slice(offset, offset + 450).forEach((operation) => {
+        if (operation.type === "delete") batch.delete(operation.ref);
+        else batch.update(operation.ref, operation.value);
+      });
+      await batch.commit();
+    }
+
+    try {
+      await deleteUser(authUser);
+    } catch (error) {
+      console.error("Les dades s'han netejat, però no s'ha pogut eliminar el compte d'autenticació:", error);
+      throw new Error("Les dades s'han netejat, però no s'ha pogut eliminar el compte d'inici de sessió. Torna a provar-ho.");
+    }
+  }
+
   const pendingMessageNotificationReads = new Set();
 
   async function markMessageNotificationsAsRead(conversationId, userId) {
+    if (isFeedbackPreview) return;
     if (!conversationId || !userId) return;
     const notifications = state.notifications.filter(
       (notification) =>
@@ -3943,6 +5878,7 @@ import {
     if (avatarEl) avatarEl.src = currentUser.avatar;
 
     const hasUnreadMessages = state.conversations.some((conversation) =>
+      isNotificationEnabled(currentUser, "messages") &&
       !conversation.hiddenFor?.includes(currentUser.id) &&
       !conversation.mutedFor?.includes(currentUser.id) &&
       hasUnreadMessagesForUser(conversation, currentUser.id)
@@ -3967,6 +5903,7 @@ import {
       (notification) =>
         notification.userId === currentUser.id &&
         !notification.read &&
+        isNotificationEnabled(currentUser, notification.linkType) &&
         !(notification.linkType === "messages" && mutedConversations.has(notification.linkId))
     );
     const unreadCount = myNotifs.length;
@@ -3995,7 +5932,7 @@ import {
       listEl.querySelectorAll(".notif-item").forEach((item) => {
         item.addEventListener("click", async () => {
           const notif = state.notifications.find((n) => n.id === item.dataset.notifId);
-          if (notif && !notif.read) {
+          if (!isFeedbackPreview && notif && !notif.read) {
             try {
               await updateDoc(doc(db, "notifications", notif.id), { read: true });
             } catch (error) {
@@ -4004,9 +5941,17 @@ import {
             }
           }
           closeAllPopovers();
-          if (item.dataset.linkType === "project") navigateTo("project", item.dataset.linkId);
+          if (item.dataset.linkType === "project" || item.dataset.linkType === "removed-project") {
+            navigateTo("project", item.dataset.linkId);
+          }
           else if (item.dataset.linkType === "messages") navigateTo("messages", item.dataset.linkId);
           else if (item.dataset.linkType === "positions") navigateTo("positions");
+          else if (item.dataset.linkType === "project-claim") {
+            openSettingsModal();
+            requestAnimationFrame(() =>
+              document.getElementById("settings-deletion-claims-section")?.scrollIntoView({ behavior: "smooth" })
+            );
+          }
         });
       });
     }
@@ -4134,7 +6079,8 @@ import {
 
   function ensureModalSuggestionButton(modal) {
     if (
-      ["modal-publish-project", "modal-suggestions", "modal-suggestion-detail"].includes(modal.id)
+      ["modal-publish-project", "modal-suggestions", "modal-suggestion-detail"].includes(modal.id) ||
+      modal.id.startsWith("modal-teacher-")
     ) {
       return;
     }
@@ -4212,7 +6158,7 @@ import {
   }
 
   function openSubjectModal(subject) {
-    const matchingProjects = state.projects.filter((project) => project.subject === subject);
+    const matchingProjects = state.projects.filter((project) => project.subject === subject && !project.deletedAt);
     const enrolledStudents = state.students.filter((student) => (student.interests || []).includes(subject));
 
     document.getElementById("modal-subject-title").textContent = subject;
@@ -4272,8 +6218,13 @@ import {
       <div class="about-contributors">
         ${["Aina Padrosa", "Fabià Pérez", "Judit Delicado", "Queralt Costa", "Saaddin Alonso"]
           .map(
-            (name, index) =>
-              `${index ? ", " : ""}<button type="button" class="about-contributor-link" data-open-profile-name="${escapeHtml(name)}" data-close-modal="modal-subject" data-i18n-ignore>${escapeHtml(name)}</button>`
+            (name, index) => {
+              const profile = getStudentByDisplayName(name);
+              const profileLink = profile
+                ? `data-open-profile="${escapeHtml(profile.id)}"`
+                : `data-open-profile-name="${escapeHtml(name)}"`;
+              return `${index ? ", " : ""}<button type="button" class="about-contributor-link" ${profileLink} data-close-modal="modal-subject" data-i18n-ignore>${escapeHtml(name)}</button>`;
+            }
           )
           .join("")}
       </div>
@@ -4324,25 +6275,21 @@ import {
     return url.toString();
   }
 
-  function isSuggestionPreviewRatioAltered() {
-    const originalRatioToggle = document.getElementById("suggestion-original-ratio");
-    const frameWidth = originalRatioToggle.checked
-      ? suggestionPreviewOriginalSize.width
-      : window.innerWidth;
-    const frameHeight = originalRatioToggle.checked
-      ? suggestionPreviewOriginalSize.height
-      : window.innerHeight;
-    const originalRatio =
-      suggestionPreviewOriginalSize.width / suggestionPreviewOriginalSize.height;
-    return Math.abs(frameWidth / frameHeight - originalRatio) > 0.01;
-  }
-
   function fitSuggestionPreview() {
     const container = document.querySelector(".suggestion-replica");
     const frame = document.getElementById("suggestion-preview-frame");
     const originalRatioToggle = document.getElementById("suggestion-original-ratio");
     const originalRatioOption = document.getElementById("suggestion-original-ratio-option");
     const infoTooltip = document.getElementById("suggestion-preview-info-tooltip");
+    const screenIsMinimized =
+      window.innerWidth < suggestionPreviewOriginalSize.width ||
+      window.innerHeight < suggestionPreviewOriginalSize.height;
+    if (!screenIsMinimized && originalRatioToggle.checked) {
+      originalRatioToggle.checked = false;
+      suggestionPreviewZoom = 1;
+      suggestionPreviewPanX = 0;
+      suggestionPreviewPanY = 0;
+    }
     const frameWidth = originalRatioToggle.checked
       ? suggestionPreviewOriginalSize.width
       : window.innerWidth;
@@ -4358,28 +6305,46 @@ import {
     const containerHeight = container.clientHeight;
     const fitScale = Math.min(1, containerWidth / frameWidth, containerHeight / frameHeight);
     const scale = fitScale * suggestionPreviewZoom;
+    const scaledFrameWidth = frameWidth * scale;
+    const scaledFrameHeight = frameHeight * scale;
+    suggestionPreviewCanPan =
+      scaledFrameWidth > containerWidth || scaledFrameHeight > containerHeight;
+    const centeredLeft = (containerWidth - scaledFrameWidth) / 2;
+    const centeredTop = (containerHeight - scaledFrameHeight) / 2;
+    const minLeft = Math.min(0, containerWidth - scaledFrameWidth);
+    const maxLeft = Math.max(0, containerWidth - scaledFrameWidth);
+    const minTop = Math.min(0, containerHeight - scaledFrameHeight);
+    const maxTop = Math.max(0, containerHeight - scaledFrameHeight);
+    const left = Math.max(minLeft, Math.min(maxLeft, centeredLeft + suggestionPreviewPanX));
+    const top = Math.max(minTop, Math.min(maxTop, centeredTop + suggestionPreviewPanY));
+    suggestionPreviewPanX = left - centeredLeft;
+    suggestionPreviewPanY = top - centeredTop;
     suggestionPreviewScale = scale;
     frame.style.width = `${frameWidth}px`;
     frame.style.height = `${frameHeight}px`;
     frame.style.transform = `scale(${scale})`;
-    frame.style.left = `${(containerWidth - frameWidth * scale) / 2}px`;
-    frame.style.top = `${(containerHeight - frameHeight * scale) / 2}px`;
+    frame.style.left = `${left}px`;
+    frame.style.top = `${top}px`;
+    document.getElementById("suggestion-preview-zoom-level").textContent =
+      `${Math.round(suggestionPreviewZoom * 100)}%`;
 
-    const originalRatio =
-      suggestionPreviewOriginalSize.width / suggestionPreviewOriginalSize.height;
-    const responsiveRatioIsAltered =
-      Math.abs(window.innerWidth / window.innerHeight - originalRatio) > 0.01;
-    const previewRatioIsAltered = isSuggestionPreviewRatioAltered();
-    originalRatioOption.hidden = !responsiveRatioIsAltered && !originalRatioToggle.checked;
+    originalRatioOption.hidden = !screenIsMinimized;
+    const showPopupWithPage =
+      isPlatformMenuOverlay(activeSuggestionReference?.overlay) &&
+      document.getElementById("suggestion-full-page").checked;
     const popupOnlyCapture =
       activeSuggestionReference?.overlay &&
+      !isPlatformMenuOverlay(activeSuggestionReference.overlay) &&
       !document.getElementById("suggestion-full-page").checked;
-    const captureDescription = popupOnlyCapture
-      ? "En enviar, s'adjuntarà només la captura del popup. Activa «Veure tota la pàgina» per incloure el fons."
-      : "En enviar, s'adjuntarà una captura de la pàgina seleccionada.";
-    infoTooltip.textContent = previewRatioIsAltered
-      ? `Desplaça amb dos dits o arrossega per navegar; fes pinça per ampliar o reduir. ${captureDescription}`
-      : `Desplaça amb dos dits o arrossega per navegar. ${captureDescription}`;
+    const captureDescription = isPlatformMenuOverlay(activeSuggestionReference?.overlay)
+      ? showPopupWithPage
+        ? "En enviar, s'adjuntarà una captura de la pàgina amb el pop-up."
+        : "En enviar, s'adjuntarà una captura de la pàgina sense el menú. Activa «Mostra el pop-up» per incloure'l."
+      : popupOnlyCapture
+        ? "En enviar, s'adjuntarà només la captura del popup. Activa «Veure tota la pàgina» per incloure el fons."
+        : "En enviar, s'adjuntarà una captura de la pàgina seleccionada.";
+    infoTooltip.textContent =
+      `Fes zoom amb els controls o amb pinça/Ctrl+roda; arrossega per moure la vista i desplaça't amb la roda. Pots navegar pels enllaços i menús. ${captureDescription}`;
   }
 
   function setSuggestionReference(reference) {
@@ -4391,21 +6356,39 @@ import {
     activeSuggestionReference = null;
   }
 
+  function setSuggestionPreviewLoading(isLoading) {
+    const loading = document.getElementById("suggestion-preview-loading");
+    loading?.classList.toggle("hidden", !isLoading);
+  }
+
   function openSuggestionsModal(overlay = getSuggestionPreviewOverlay()) {
     const form = document.getElementById("suggestion-form");
     form.reset();
     document.getElementById("suggestion-error").classList.add("hidden");
     suggestionPreviewZoom = 1;
+    suggestionPreviewPanX = 0;
+    suggestionPreviewPanY = 0;
     const reference = makeSuggestionReference(ui.route, getCurrentRouteId(), overlay);
     setSuggestionReference(reference);
-    document.getElementById("suggestion-full-page-option").hidden = !reference.overlay;
+    updateSuggestionCaptureOption(reference);
     document.getElementById("suggestion-reference").hidden = false;
+    setSuggestionPreviewLoading(true);
     document.getElementById("suggestion-preview-frame").src = getSuggestionPreviewUrl(reference);
     openModal("modal-suggestions");
     requestAnimationFrame(fitSuggestionPreview);
   }
 
   let html2CanvasLoader = null;
+  async function waitForSuggestionPreviewReady(previewDocument) {
+    const deadline = Date.now() + 20000;
+    while (previewDocument.documentElement.dataset.suggestionPreviewReady !== "true") {
+      if (Date.now() >= deadline) {
+        throw new Error("La rèplica encara no ha carregat el contingut de la pantalla.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
   async function captureSuggestionPreview() {
     const frame = document.getElementById("suggestion-preview-frame");
     const previewWindow = frame.contentWindow;
@@ -4414,6 +6397,7 @@ import {
       throw new Error("La rèplica encara no està preparada per capturar-la.");
     }
 
+    await waitForSuggestionPreviewReady(previewDocument);
     html2CanvasLoader ||= import("https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/+esm")
       .then((module) => module.default)
       .catch((error) => {
@@ -4421,31 +6405,32 @@ import {
         throw error;
       });
     const html2canvas = await html2CanvasLoader;
-      const showFullPage = document.getElementById("suggestion-full-page").checked;
-      const overlay = activeSuggestionReference?.overlay;
-      const overlayElementIdByType = {
-        about: "modal-subject",
-        subject: "modal-subject",
-        "project-wizard": "modal-publish-project",
-        "profile-edit": "modal-edit-profile",
-        "create-menu": "modal-create"
-      };
-      const overlayElementId = overlayElementIdByType[overlay?.type] || overlay?.id;
-      const overlayTarget = overlay && !showFullPage
-        ? overlay.type === "popover"
-          ? previewDocument.getElementById(overlay.id)
-          : previewDocument.getElementById(overlayElementId)?.querySelector(".modal-card, .create-modal-card")
-        : null;
-      if (overlay && !showFullPage && !overlayTarget) {
-        throw new Error("No s'ha trobat el popup seleccionat a la rèplica.");
-      }
-      const captureTarget = overlayTarget || previewDocument.documentElement;
-      const bounds = overlayTarget?.getBoundingClientRect();
-      const width = Math.round(bounds?.width || previewWindow.innerWidth);
-      const height = Math.round(bounds?.height || previewWindow.innerHeight);
+    const showFullPage = document.getElementById("suggestion-full-page").checked;
+    const overlay = activeSuggestionReference?.overlay;
+    const captureFullPage = isPlatformMenuOverlay(overlay) || showFullPage;
+    const overlayElementIdByType = {
+      about: "modal-subject",
+      subject: "modal-subject",
+      "project-wizard": "modal-publish-project",
+      "profile-edit": "modal-edit-profile",
+      "create-menu": "modal-create"
+    };
+    const overlayElementId = overlayElementIdByType[overlay?.type] || overlay?.id;
+    const overlayTarget = overlay && !captureFullPage
+      ? overlay.type === "popover"
+        ? previewDocument.getElementById(overlay.id)
+        : previewDocument.getElementById(overlayElementId)?.querySelector(".modal-card, .create-modal-card")
+      : null;
+    if (overlay && !captureFullPage && !overlayTarget) {
+      throw new Error("No s'ha trobat el popup seleccionat a la rèplica.");
+    }
+    const captureTarget = overlayTarget || previewDocument.documentElement;
+    const bounds = overlayTarget?.getBoundingClientRect();
+    const width = Math.round(bounds?.width || previewWindow.innerWidth);
+    const height = Math.round(bounds?.height || previewWindow.innerHeight);
     if (!width || !height) throw new Error("La rèplica no té una mida vàlida.");
     const scale = Math.min(1, 1280 / width, 720 / height);
-      const canvas = await html2canvas(captureTarget, {
+    const canvas = await html2canvas(captureTarget, {
       allowTaint: false,
       backgroundColor: "#ffffff",
       height,
@@ -4454,9 +6439,9 @@ import {
       scale,
       useCORS: true,
       width,
-        windowHeight: previewWindow.innerHeight,
-        windowWidth: previewWindow.innerWidth,
-        ...(overlayTarget ? {} : { x: previewWindow.scrollX, y: previewWindow.scrollY })
+      windowHeight: previewWindow.innerHeight,
+      windowWidth: previewWindow.innerWidth,
+      ...(overlayTarget ? {} : { x: previewWindow.scrollX, y: previewWindow.scrollY })
     });
     return canvas.toDataURL("image/jpeg", 0.76);
   }
@@ -4464,14 +6449,23 @@ import {
   function initializeSuggestionBox() {
     const form = document.getElementById("suggestion-form");
     const textOnlyToggle = document.getElementById("suggestion-text-only");
-      const fullPageToggle = document.getElementById("suggestion-full-page");
-      const fullPageOption = document.getElementById("suggestion-full-page-option");
+    const fullPageToggle = document.getElementById("suggestion-full-page");
     const originalRatioToggle = document.getElementById("suggestion-original-ratio");
     const referenceSection = document.getElementById("suggestion-reference");
     const previewFrame = document.getElementById("suggestion-preview-frame");
     const previewContainer = document.querySelector(".suggestion-replica");
     const errorElement = document.getElementById("suggestion-error");
     const submitButton = document.getElementById("suggestion-submit");
+    const syncPlatformMenuPreview = () => {
+      if (!isPlatformMenuOverlay(activeSuggestionReference?.overlay)) return;
+      const previewDocument = previewFrame.contentDocument;
+      const menu = previewDocument?.getElementById("platform-dropdown");
+      const trigger = previewDocument?.getElementById("platform-menu-trigger");
+      if (!menu) return;
+      const showPopup = fullPageToggle.checked;
+      menu.classList.toggle("hidden", !showPopup);
+      trigger?.setAttribute("aria-expanded", String(showPopup));
+    };
     let gestureZoomStart = 1;
     let previewDrag = null;
     let suppressPreviewClick = false;
@@ -4499,7 +6493,6 @@ import {
     const zoomPreview = (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (!isSuggestionPreviewRatioAltered()) return;
       suggestionPreviewZoom = Math.max(
         0.5,
         Math.min(3, suggestionPreviewZoom * Math.exp(-event.deltaY * 0.002))
@@ -4550,7 +6543,6 @@ import {
         "gesturestart",
         (event) => {
           event.preventDefault();
-          if (!isSuggestionPreviewRatioAltered()) return;
           gestureZoomStart = suggestionPreviewZoom;
         },
         { passive: false }
@@ -4559,7 +6551,6 @@ import {
         "gesturechange",
         (event) => {
           event.preventDefault();
-          if (!isSuggestionPreviewRatioAltered()) return;
           suggestionPreviewZoom = Math.max(
             0.5,
             Math.min(3, gestureZoomStart * event.scale)
@@ -4604,8 +6595,14 @@ import {
           if (!previewDrag.moved) return;
           event.preventDefault();
           event.stopPropagation();
-          previewDrag.scrollTarget.scrollLeft -= deltaX;
-          previewDrag.scrollTarget.scrollTop -= deltaY;
+          if (suggestionPreviewCanPan) {
+            suggestionPreviewPanX += deltaX * suggestionPreviewScale;
+            suggestionPreviewPanY += deltaY * suggestionPreviewScale;
+            fitSuggestionPreview();
+          } else {
+            previewDrag.scrollTarget.scrollLeft -= deltaX;
+            previewDrag.scrollTarget.scrollTop -= deltaY;
+          }
           root.style.cursor = "grabbing";
         },
         { capture: true, passive: false }
@@ -4637,19 +6634,53 @@ import {
     textOnlyToggle.addEventListener("change", () => {
       referenceSection.hidden = textOnlyToggle.checked;
       if (textOnlyToggle.checked) {
+        setSuggestionPreviewLoading(false);
         previewFrame.src = "about:blank";
       } else if (activeSuggestionReference) {
+        setSuggestionPreviewLoading(true);
         previewFrame.src = getSuggestionPreviewUrl(activeSuggestionReference);
         requestAnimationFrame(fitSuggestionPreview);
       }
     });
     originalRatioToggle.addEventListener("change", () => {
-      if (originalRatioToggle.checked) suggestionPreviewZoom = 1;
+      if (originalRatioToggle.checked) {
+        suggestionPreviewZoom = 1;
+        suggestionPreviewPanX = 0;
+        suggestionPreviewPanY = 0;
+      }
       fitSuggestionPreview();
     });
-    fullPageToggle.addEventListener("change", fitSuggestionPreview);
+    document.getElementById("suggestion-preview-zoom-out").addEventListener("click", () => {
+      suggestionPreviewZoom = Math.max(0.5, suggestionPreviewZoom / 1.2);
+      fitSuggestionPreview();
+    });
+    document.getElementById("suggestion-preview-zoom-in").addEventListener("click", () => {
+      suggestionPreviewZoom = Math.min(3, suggestionPreviewZoom * 1.2);
+      fitSuggestionPreview();
+    });
+    document.getElementById("suggestion-preview-zoom-reset").addEventListener("click", () => {
+      suggestionPreviewZoom = 1;
+      suggestionPreviewPanX = 0;
+      suggestionPreviewPanY = 0;
+      fitSuggestionPreview();
+    });
+    fullPageToggle.addEventListener("change", () => {
+      syncPlatformMenuPreview();
+      fitSuggestionPreview();
+    });
     previewContainer.addEventListener("wheel", handleDisplayWheel, { passive: false });
-    previewFrame.addEventListener("load", attachPreviewInteractions);
+    previewFrame.addEventListener("load", () => {
+      attachPreviewInteractions();
+      syncPlatformMenuPreview();
+      if (
+        !document.getElementById("modal-suggestions").classList.contains("hidden") &&
+        previewFrame.src !== "about:blank"
+      ) {
+        setSuggestionPreviewLoading(
+          previewFrame.contentDocument?.documentElement.dataset.suggestionPreviewReady !== "true"
+        );
+      }
+    });
     window.addEventListener("resize", fitSuggestionPreview);
     document.addEventListener("fullscreenchange", fitSuggestionPreview);
 
@@ -4657,9 +6688,28 @@ import {
       if (
         event.origin !== window.location.origin ||
         event.source !== previewFrame.contentWindow ||
-        event.data?.type !== "suggestion-preview-route" ||
-        !validRoutes.has(event.data.route) ||
         document.getElementById("modal-suggestions").classList.contains("hidden")
+      ) {
+        return;
+      }
+      if (event.data?.type === "suggestion-preview-ready") {
+        setSuggestionPreviewLoading(false);
+        return;
+      }
+      if (event.data?.type !== "suggestion-preview-route" || !validRoutes.has(event.data.route)) {
+        return;
+      }
+      if (
+        previewFrame.contentDocument?.documentElement.dataset.suggestionPreviewReady !== "true"
+      ) {
+        setSuggestionPreviewLoading(true);
+      }
+      const eventOverlay = normalizeSuggestionOverlay(event.data.overlay);
+      if (
+        isPlatformMenuOverlay(activeSuggestionReference?.overlay) &&
+        event.data.route === activeSuggestionReference.route &&
+        (event.data.routeId || "") === activeSuggestionReference.routeId &&
+        !eventOverlay
       ) {
         return;
       }
@@ -4667,13 +6717,14 @@ import {
       const reference = makeSuggestionReference(
         event.data.route,
         event.data.routeId,
-        normalizeSuggestionOverlay(event.data.overlay)
+        eventOverlay
       );
       if (JSON.stringify(previousOverlay) !== JSON.stringify(reference.overlay)) {
         fullPageToggle.checked = false;
       }
-      fullPageOption.hidden = !reference.overlay;
+      updateSuggestionCaptureOption(reference);
       setSuggestionReference(reference);
+      syncPlatformMenuPreview();
       requestAnimationFrame(fitSuggestionPreview);
     });
 
@@ -4742,20 +6793,31 @@ import {
     document.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : null;
       const navigationElement = target?.closest(
-        "[data-route], [data-open-project], [data-open-profile], [data-open-profile-name]"
+        "[data-route], [data-open-project], [data-open-project-comment], [data-open-project-photo], [data-open-profile], [data-open-profile-name], [data-open-suggestion], [data-open-teacher-item], [data-category], [data-select-conv], .notif-item"
       );
       const interactiveElement = target?.closest("button, a, input, select, textarea, [role='button']");
       const forbiddenAction = interactiveElement?.matches(
-        "[data-action='open-suggestions'], [data-route='suggestions'], #logout-btn, button[type='submit'], input[type='submit'], input[type='image']"
+        "[data-action='open-suggestions'], #logout-btn, button[type='submit'], input[type='submit'], input[type='image']"
       );
+      const linkElement = target?.closest("a[href]");
+      const isInternalLink =
+        linkElement && new URL(linkElement.href, window.location.href).origin === window.location.origin;
       const safeControl = target?.closest(
-        "#platform-menu-trigger, #create-menu-trigger, #notif-menu-trigger, #profile-menu-trigger, #open-profile-edit, #proj-wizard-next, #proj-wizard-back, [data-action='open-about'], [data-action='open-publish-project'], [data-close-modal], [data-app-back]"
+        "#platform-menu-trigger, #create-menu-trigger, #notif-menu-trigger, #profile-menu-trigger, #open-profile-edit, #proj-wizard-next, #proj-wizard-back, #toggle-advanced-filters, #clear-all-filters-btn, #empty-reset-btn, #load-more-projects-btn, #search-clear-btn, #filter-subject, #filter-professor, #filter-year, #filter-stage, #filter-team, #filter-status, #filter-urgent-only, #pos-filter-role, #pos-filter-comp, #pos-filter-type, #pos-filter-location, #comment-sort-select, #chat-archive-toggle, [data-apply-pos], [data-chat-menu-trigger], [data-profile-stat], [data-teacher-tab], [data-action='open-about'], [data-action='open-settings'], [data-action='open-publish-project'], [data-action='open-publish-position'], [data-close-modal], [data-app-back]"
+      );
+      const unsafePreviewAction = target?.closest(
+        "#mark-all-read-btn, [data-notification-preference], [data-rate-comment], [data-second-comment], [data-private-reply], [data-contact-owner], [data-conversation-action]"
       );
       const editablePreviewForm = target?.closest("#modal-publish-project");
+      const safeFormControl =
+        interactiveElement && /^(INPUT|SELECT|TEXTAREA)$/.test(interactiveElement.tagName);
       if (
         !forbiddenAction &&
+        !unsafePreviewAction &&
         ((navigationElement && (!interactiveElement || interactiveElement === navigationElement)) ||
+          isInternalLink ||
           safeControl ||
+          safeFormControl ||
           (editablePreviewForm && interactiveElement))
       ) {
         return;
@@ -4800,7 +6862,7 @@ import {
       openEditProfileModal(getCurrentUser());
     } else if (overlay.type === "create-menu") {
       openModal("modal-create");
-    } else if (overlay.type === "popover") {
+    } else if (overlay.type === "popover" && !isPlatformMenuOverlay(overlay)) {
       const triggerByMenu = {
         "platform-dropdown": "platform-menu-trigger",
         "notif-dropdown": "notif-menu-trigger",
@@ -4956,6 +7018,9 @@ import {
     document.getElementById("modal-project-title").textContent = "Publicar nou projecte";
     document.getElementById("publish-project-form").reset();
     document.getElementById("proj-edit-id").value = "";
+    document.getElementById("proj-version-change-group").classList.add("hidden");
+    document.getElementById("proj-version-change-note").value = "";
+    document.getElementById("proj-wizard-submit").textContent = "Publicar projecte";
     document.getElementById("proj-participants-can-manage").disabled = false;
     document.getElementById("proj-deadline").value = daysFromNow(7);
     document.getElementById("proj-collab-start").value = daysFromNow(3);
@@ -4976,6 +7041,9 @@ import {
   function openEditProjectModal(project) {
     document.getElementById("modal-project-title").textContent = "Editar projecte";
     document.getElementById("proj-edit-id").value = project.id;
+    document.getElementById("proj-version-change-group").classList.remove("hidden");
+    document.getElementById("proj-version-change-note").value = "";
+    document.getElementById("proj-wizard-submit").textContent = "Desar nova versió";
     document.getElementById("proj-title").value = project.title || "";
     document.getElementById("proj-category").value = project.category || "Disseny gràfic";
     const normAspect = (project.aspect || "portrait").replace(/^span-/, "");
@@ -5087,6 +7155,11 @@ import {
     const modal = document.getElementById(modalId);
     if (modal) modal.classList.add("hidden");
     if (modalId === "modal-suggestions") clearSuggestionPreview();
+    if (modalId === "modal-teacher-detail") {
+      teacherFeedbackUnsubscribe?.();
+      teacherFeedbackUnsubscribe = null;
+      activeTeacherItem = null;
+    }
     if (keepForBack) {
       modalBackHistory.push(modalId);
     } else if (!preserveHistory) {
@@ -5188,7 +7261,7 @@ import {
   }
 
   function getRegistrationTotalSteps(role = getSelectedRegistrationRole()) {
-    return role === "alumni" ? 2 : 3;
+    return role === "student" ? 3 : 2;
   }
 
   let authRegisterStep = 1;
@@ -5202,13 +7275,18 @@ import {
     const studentAcademicTarget = document.getElementById("auth-student-academic-target");
     const academicFields = document.getElementById("auth-academic-fields");
     const stepLabels =
-      role === "alumni"
-        ? ["Pas 1 de 2 · Perfil", "Pas 2 de 2 · Dades personals"]
-        : ["Pas 1 de 3 · Perfil", "Pas 2 de 3 · Dades personals", "Pas 3 de 3 · Grau i assignatures"];
+      role === "student"
+        ? ["Pas 1 de 3 · Perfil", "Pas 2 de 3 · Dades personals", "Pas 3 de 3 · Grau i assignatures"]
+        : ["Pas 1 de 2 · Perfil", "Pas 2 de 2 · Dades personals"];
     authRegisterStep = Math.max(1, Math.min(totalSteps, step));
 
     if (personalDetailsTitle) {
-      personalDetailsTitle.textContent = role === "alumni" ? "2. Dades personals i perfil" : "Dades personals i perfil";
+      personalDetailsTitle.textContent =
+        role === "teacher"
+          ? "2. Dades professionals i perfil"
+          : role === "alumni"
+            ? "2. Dades personals i perfil"
+            : "Dades personals i perfil";
     }
     if (alumniAcademicHeading && alumniAcademicTarget && studentAcademicTarget && academicFields) {
       alumniAcademicHeading.classList.toggle("hidden", role !== "alumni");
@@ -5351,15 +7429,45 @@ import {
         .join("") || "IE";
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240">
       <rect width="240" height="240" rx="120" fill="${color}" />
-      <text x="50%" y="52%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="Inter, Arial, sans-serif" font-size="88" font-weight="700">${initials}</text>
+      <text x="50%" y="52%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="88" font-weight="700">${initials}</text>
     </svg>`;
     return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
   }
 
-  function enterApp() {
+  function showAdminPortalChooser() {
+    if (!isSuggestionManager()) return;
+    stopStudentRealtimeSync();
+    stopTeacherRealtimeSync();
+    activePortal = "admin-chooser";
+    state.teacherProfile = null;
+    document.body.classList.remove("authenticated", "teacher-portal-active", "auth-loading");
+    document.body.classList.remove("messages-route-active");
+    document.documentElement.classList.remove("messages-route-active");
+    document.getElementById("teacher-portal")?.classList.add("hidden");
+    const authPage = document.getElementById("auth-page");
+    authPage?.classList.remove("hidden");
+    ["auth-start-view", "auth-login-view", "auth-recovery-view", "auth-register-view"].forEach((id) => {
+      document.getElementById(id)?.classList.add("hidden");
+    });
+    document.getElementById("admin-portal-view")?.classList.remove("hidden");
+  }
+
+  function enterStudentPortal() {
+    if (state.currentUserProfile?.role === "teacher" && !isSuggestionManager()) {
+      enterTeacherPortal();
+      return;
+    }
+    stopTeacherRealtimeSync();
+    activePortal = "student";
     document.body.classList.add("authenticated");
+    document.body.classList.remove("teacher-portal-active");
     const authPage = document.getElementById("auth-page");
     if (authPage) authPage.classList.add("hidden");
+    document.getElementById("admin-portal-view")?.classList.add("hidden");
+    document.getElementById("teacher-portal")?.classList.add("hidden");
+    document.getElementById("admin-portal-switch")?.classList.toggle("hidden", !isSuggestionManager());
+    startRealtimeSync();
+    syncSuggestionAccess();
     document.body.classList.remove("auth-loading");
     navigateTo(
       ui.route,
@@ -5372,7 +7480,78 @@ import {
             : null,
       { restore: restoreSavedViewOnEntry }
     );
-    restoreSuggestionPreviewOverlay();
+  }
+
+  async function loadTeacherCommunityFrame() {
+    const frame = document.getElementById("teacher-community-frame");
+    const unavailable = document.getElementById("teacher-community-unavailable");
+    if (!frame || !unavailable || !frame.dataset.src) {
+      const error = new Error("No s'ha trobat l'element de la comunitat docent.");
+      console.error("No s'ha pogut carregar la comunitat docent.", error);
+      showToast("No s'ha pogut carregar la comunitat docent.");
+      return;
+    }
+
+    frame.classList.add("hidden");
+    unavailable.classList.add("hidden");
+    try {
+      const response = await fetch(frame.dataset.src, {
+        method: "HEAD",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        throw new Error(`La comunitat docent no està compilada (HTTP ${response.status}).`);
+      }
+
+      const communityUrl = new URL(frame.dataset.src, window.location.href);
+      communityUrl.searchParams.set("embedded", "1");
+      if (isSuggestionManager()) {
+        communityUrl.searchParams.set("admin", "1");
+      }
+      frame.src = communityUrl.href;
+      frame.classList.remove("hidden");
+    } catch (error) {
+      console.error("No s'ha pogut carregar la comunitat docent.", error);
+      unavailable.classList.remove("hidden");
+      showToast("No s'ha pogut carregar la comunitat docent.");
+    }
+  }
+
+  function enterTeacherPortal() {
+    if (!isTeacherPortalUser()) {
+      showToast("No tens accés al portal de professors.");
+      return;
+    }
+    stopStudentRealtimeSync();
+    stopTeacherRealtimeSync();
+    activePortal = "teacher";
+    state.teacherProfile = isSuggestionManager()
+      ? { ...(state.currentUserProfile || {}), id: state.currentUserId, role: "teacher" }
+      : state.currentUserProfile;
+    document.body.classList.add("authenticated", "teacher-portal-active");
+    document.body.classList.remove("auth-loading");
+    document.getElementById("auth-page")?.classList.add("hidden");
+    document.getElementById("teacher-portal")?.classList.remove("hidden");
+    document.getElementById("teacher-portal-legacy")?.classList.add("hidden");
+    document.getElementById("teacher-portal-user-name").textContent =
+      state.teacherProfile?.name || "Professor/a";
+    document.getElementById("teacher-return-portals")?.classList.toggle("hidden", !isSuggestionManager());
+    document.getElementById("admin-portal-switch")?.classList.add("hidden");
+    updateSuggestionPreviewReadiness();
+    void loadTeacherCommunityFrame();
+  }
+
+  function enterApp() {
+    if (isSuggestionManager()) {
+      if (isFeedbackPreview) enterStudentPortal();
+      else showAdminPortalChooser();
+      return;
+    }
+    if (state.currentUserProfile?.role === "teacher") {
+      enterTeacherPortal();
+      return;
+    }
+    enterStudentPortal();
   }
 
   function setupAuthFlow() {
@@ -5407,6 +7586,7 @@ import {
       loginView.classList.toggle("hidden", step !== "login");
       recoveryView.classList.toggle("hidden", step !== "recovery");
       registerView.classList.toggle("hidden", step !== "register");
+      document.getElementById("admin-portal-view")?.classList.add("hidden");
       if (step === "register") {
         setAuthRegisterStep(1);
       }
@@ -5417,6 +7597,40 @@ import {
       showAuthStep("login");
     });
     document.getElementById("auth-create-option").addEventListener("click", () => showAuthStep("register"));
+    document.getElementById("admin-enter-students").addEventListener("click", enterStudentPortal);
+    document.getElementById("admin-enter-teachers").addEventListener("click", enterTeacherPortal);
+    document.getElementById("teacher-return-portals").addEventListener("click", showAdminPortalChooser);
+    document.getElementById("teacher-portal-logout").addEventListener("click", async () => {
+      await signOut(auth);
+    });
+    window.addEventListener("message", async (event) => {
+      const communityFrame = document.getElementById("teacher-community-frame");
+      if (
+        event.origin !== window.location.origin ||
+        event.source !== communityFrame?.contentWindow ||
+        typeof event.data?.type !== "string"
+      ) {
+        return;
+      }
+
+      if (event.data.type === "intreramers:return-to-portals") {
+        if (isSuggestionManager()) {
+          showAdminPortalChooser();
+        } else {
+          showToast("No tens accés a la selecció de portals.");
+        }
+        return;
+      }
+
+      if (event.data.type === "intreramers:logout") {
+        try {
+          await signOut(auth);
+        } catch (error) {
+          console.error("No s'ha pogut tancar la sessió.", error);
+          showToast("No s'ha pogut tancar la sessió.");
+        }
+      }
+    });
     document.getElementById("auth-register-next").addEventListener("click", advanceAuthRegisterStep);
     document.getElementById("auth-register-back").addEventListener("click", () => setAuthRegisterStep(authRegisterStep - 1));
     document.getElementById("auth-forgot-password").addEventListener("click", () => {
@@ -5493,8 +7707,32 @@ import {
       const role = getSelectedRegistrationRole();
       const program = getRegistrationProgram();
       const previousYear = yearSelect.value;
+      const isTeacher = role === "teacher";
+      const academicFields = document.getElementById("auth-academic-fields");
+      const uploadLabel = document.querySelector(".auth-upload-btn");
+      academicFields?.classList.toggle("hidden", isTeacher);
+      degreeSelect.required = !isTeacher;
+      degreeSelect.disabled = isTeacher;
+      yearSelect.required = !isTeacher;
+      uploadLabel?.classList.toggle("hidden", isTeacher);
+      if (isTeacher) {
+        uploadedAvatar = "";
+        avatarUpload.value = "";
+        avatarImage.hidden = true;
+        avatarInitials.hidden = false;
+        alumniAcademicHeading.classList.add("hidden");
+        yearSelect.disabled = true;
+        yearSelect.innerHTML = `<option value="" selected>No cal indicar el curs</option>`;
+        renderAuthSubjectOptions(new Set());
+        if (registerView && !registerView.classList.contains("hidden")) {
+          setAuthRegisterStep(authRegisterStep);
+        }
+        return;
+      }
 
       if (!program) {
+        degreeSelect.disabled = false;
+        degreeSelect.required = true;
         yearLabel.textContent = role === "alumni" ? "Any de graduació *" : "Curs actual *";
         yearSelect.disabled = true;
         yearSelect.innerHTML = `<option value="" selected>Selecciona primer el grau</option>`;
@@ -5505,6 +7743,8 @@ import {
         return;
       }
 
+      degreeSelect.disabled = false;
+      degreeSelect.required = true;
       yearSelect.disabled = false;
       if (role === "alumni") {
         yearLabel.textContent = "Any de graduació *";
@@ -5581,12 +7821,12 @@ import {
       const errorEl = document.getElementById("auth-form-error");
       const submitBtn = document.getElementById("auth-register-submit");
 
-      if (!program) {
+      if (role !== "teacher" && !program) {
         errorEl.textContent = "Selecciona el teu grau.";
         errorEl.classList.remove("hidden");
         return;
       }
-      if (!year) {
+      if (role !== "teacher" && !year) {
         errorEl.textContent = role === "alumni" ? "Selecciona l'any de graduació." : "Selecciona el teu curs actual.";
         errorEl.classList.remove("hidden");
         return;
@@ -5595,37 +7835,54 @@ import {
       submitBtn.disabled = true;
       submitBtn.textContent = "Creant compte...";
       errorEl.classList.add("hidden");
+      let resolveRegistrationSetup;
+      const registrationSetup = {
+        uid: null,
+        promise: new Promise((resolve) => {
+          resolveRegistrationSetup = resolve;
+        })
+      };
+      pendingRegistrationSetup = registrationSetup;
+      let profileCreated = false;
 
       try {
         const cred = await createUserWithEmailAndPassword(auth, email, password);
         const uid = cred.user.uid;
-        let finalAvatar = uploadedAvatar || makeInitialAvatar(fullName, colorInput.value);
-        if (uploadedAvatar) {
+        registrationSetup.uid = uid;
+        let finalAvatar = role === "teacher"
+          ? makeInitialAvatar(fullName, colorInput.value)
+          : uploadedAvatar || makeInitialAvatar(fullName, colorInput.value);
+        if (uploadedAvatar && role !== "teacher") {
           finalAvatar = await uploadDataUrlIfNeeded(uploadedAvatar, "avatars");
         }
 
-        const newStudent = {
+        const newProfile = {
           id: uid,
           name: fullName,
           email,
           role,
-          degree,
-          year,
           avatarColor: colorInput.value,
           avatar: finalAvatar,
-          bio:
-            role === "alumni"
-              ? `Alumni ERAM (${program.shortName}, ${year}).`
-              : `Estudiant de ${year} de ${program.shortName} a l'ERAM.`,
-          interests: role === "student" ? selectedSubjects : [],
-          points: 0,
-          projectsCount: 0,
-          commentsCount: 0,
-          usefulCommentsCount: 0,
-          secondedCount: 0
+          ...(role === "teacher"
+            ? { department: "", subjects: [] }
+            : {
+              degree,
+              year,
+              bio:
+                role === "alumni"
+                  ? `Alumni ERAM (${program.shortName}, ${year}).`
+                  : `Estudiant de ${year} de ${program.shortName} a l'ERAM.`,
+              interests: role === "student" ? selectedSubjects : [],
+              points: 0,
+              projectsCount: 0,
+              commentsCount: 0,
+              usefulCommentsCount: 0,
+              secondedCount: 0
+            })
         };
 
-        await setDoc(doc(db, "students", uid), newStudent);
+        await setDoc(doc(db, role === "teacher" ? "teachers" : "students", uid), newProfile);
+        profileCreated = true;
         showToast(`Benvingut/da a Intreramer, ${firstName}!`);
       } catch (err) {
         console.error(err);
@@ -5635,6 +7892,11 @@ import {
             : "Error en crear el compte: " + (err.message || "torna-ho a provar.");
         errorEl.classList.remove("hidden");
       } finally {
+        resolveRegistrationSetup?.({
+          uid: registrationSetup.uid,
+          role,
+          success: profileCreated
+        });
         submitBtn.disabled = false;
         submitBtn.textContent = "Crear compte i iniciar sessió";
       }
@@ -5722,7 +7984,95 @@ import {
         if (action === "open-suggestions") {
           openSuggestionsModal(suggestionOverlay);
         }
+        if (action === "open-settings") {
+          openSettingsModal();
+        }
+        if (action === "admin-portals") {
+          showAdminPortalChooser();
+        }
       });
+    });
+
+    document.getElementById("teacher-create-post").addEventListener("click", () => {
+      document.getElementById("teacher-post-form").reset();
+      document.getElementById("teacher-post-error").classList.add("hidden");
+      openModal("modal-teacher-post");
+    });
+    document.getElementById("teacher-create-correction").addEventListener("click", () => {
+      document.getElementById("teacher-correction-form").reset();
+      document.getElementById("teacher-correction-error").classList.add("hidden");
+      openModal("modal-teacher-correction");
+    });
+    document.getElementById("teacher-post-form").addEventListener("submit", submitTeacherPost);
+    document.getElementById("teacher-correction-form").addEventListener("submit", submitTeacherCorrection);
+    document.getElementById("teacher-feedback-form").addEventListener("submit", submitTeacherFeedback);
+    document.querySelectorAll("[data-teacher-tab]").forEach((button) => {
+      button.addEventListener("click", () => setTeacherPortalTab(button.dataset.teacherTab));
+    });
+    document.querySelector(".teacher-portal-brand")?.addEventListener("click", (event) => {
+      event.preventDefault();
+      if (activePortal === "teacher") setTeacherPortalTab("resources");
+    });
+
+    document.querySelectorAll("[data-notification-preference]").forEach((input) => {
+      input.addEventListener("change", () => void saveNotificationPreference(input));
+    });
+
+    document.getElementById("project-deletion-form").addEventListener("submit", submitProjectDeletion);
+    document.getElementById("settings-removed-projects-list").addEventListener("submit", (event) => {
+      void submitProjectDeletionClaim(event);
+    });
+
+    document.getElementById("settings-delete-start").addEventListener("click", () => {
+      document.getElementById("settings-delete-confirm").classList.remove("hidden");
+      document.getElementById("delete-account-password").focus();
+    });
+    document.getElementById("settings-delete-cancel").addEventListener("click", () => {
+      document.getElementById("delete-account-form").reset();
+      document.getElementById("settings-delete-confirm").classList.add("hidden");
+      document.getElementById("delete-account-error").classList.add("hidden");
+      document.getElementById("settings-delete-submit").disabled = true;
+    });
+    const deleteConfirmationInput = document.getElementById("delete-account-confirmation");
+    const deletePasswordInput = document.getElementById("delete-account-password");
+    const deleteSubmitButton = document.getElementById("settings-delete-submit");
+    const updateDeleteSubmitState = () => {
+      deleteSubmitButton.disabled =
+        deleteConfirmationInput.value.trim() !== "ELIMINAR" || !deletePasswordInput.value;
+    };
+    deleteConfirmationInput.addEventListener("input", updateDeleteSubmitState);
+    deletePasswordInput.addEventListener("input", updateDeleteSubmitState);
+    document.getElementById("delete-account-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const errorBox = document.getElementById("delete-account-error");
+      if (deleteConfirmationInput.value.trim() !== "ELIMINAR") {
+        errorBox.textContent = "Escriu ELIMINAR per confirmar l'acció.";
+        errorBox.classList.remove("hidden");
+        return;
+      }
+
+      deleteSubmitButton.disabled = true;
+      deleteSubmitButton.textContent = "Eliminant...";
+      errorBox.classList.add("hidden");
+      try {
+        await deleteCurrentAccount(deletePasswordInput.value);
+        closeModal("modal-settings");
+        showToast("El compte i les dades associades s'han eliminat.");
+      } catch (error) {
+        const code = error?.code;
+        if (code === "auth/wrong-password" || code === "auth/invalid-credential") {
+          errorBox.textContent = "La contrasenya no és correcta.";
+        } else if (code === "auth/network-request-failed") {
+          errorBox.textContent = "No hi ha connexió. Comprova la xarxa i torna-ho a provar.";
+        } else {
+          errorBox.textContent = error?.message || "No s'ha pogut eliminar el compte. Torna-ho a provar.";
+        }
+        errorBox.classList.remove("hidden");
+        console.error("No s'ha pogut completar l'eliminació del compte:", error);
+      } finally {
+        deleteSubmitButton.textContent = "Eliminar definitivament";
+        updateDeleteSubmitState();
+      }
     });
 
     document.querySelectorAll(".popover-item[data-route]").forEach((btn) => {
@@ -6025,7 +8375,7 @@ import {
 
       const submitBtn = document.getElementById("proj-wizard-submit");
       submitBtn.disabled = true;
-      submitBtn.textContent = "Publicant...";
+      submitBtn.textContent = editId ? "Desant versió..." : "Publicant...";
 
       try {
         const category = document.getElementById("proj-category").value;
@@ -6122,24 +8472,51 @@ import {
         };
 
         if (existingProject) {
-          await updateDoc(doc(db, "projects", existingProject.id), projectData);
+          const previousVersions = getProjectVersions(existingProject);
+          const nextVersionNumber = Math.max(...previousVersions.map((version) => version.version)) + 1;
+          const nextVersions = [
+            ...previousVersions,
+            {
+              version: nextVersionNumber,
+              createdAt: new Date().toISOString(),
+              changeNote:
+                document.getElementById("proj-version-change-note").value.trim() ||
+                `Canvis desats a la versió ${nextVersionNumber}`,
+              snapshot: getProjectVersionSnapshot(projectData)
+            }
+          ];
+          await updateDoc(doc(db, "projects", existingProject.id), {
+            ...projectData,
+            version: nextVersionNumber,
+            versions: nextVersions
+          });
+          projectVersionSelections.set(existingProject.id, nextVersions.length - 1);
           uploadedProjectCover = "";
           uploadedProjectMediaImages = [];
           setProjectCropSource("");
           closeModal("modal-publish-project");
           navigateTo("project", existingProject.id);
-          showToast("Projecte actualitzat correctament.");
+          showToast(`Nova versió del projecte desada (v${nextVersionNumber}).`);
           return;
         }
 
         const newId = "proj-" + Date.now();
+        const createdAt = new Date().toISOString();
+        const initialVersion = {
+          version: 1,
+          createdAt,
+          changeNote: "Versió inicial publicada",
+          snapshot: getProjectVersionSnapshot(projectData)
+        };
         const newProj = {
           id: newId,
           ...projectData,
-          createdAt: new Date().toISOString().split("T")[0],
+          createdAt: createdAt.split("T")[0],
           createdTimestamp: Date.now(),
           ownerId: currentUser.id,
-          status: "In progress"
+          status: "In progress",
+          version: 1,
+          versions: [initialVersion]
         };
 
         await setDoc(doc(db, "projects", newId), newProj);
@@ -6160,7 +8537,7 @@ import {
         showToast("Error en publicar el projecte: " + (err.message || "torna-ho a provar."));
       } finally {
         submitBtn.disabled = false;
-        submitBtn.textContent = "Publicar projecte";
+        submitBtn.textContent = document.getElementById("proj-edit-id").value ? "Desar nova versió" : "Publicar projecte";
       }
     });
 
@@ -6376,6 +8753,23 @@ import {
         return;
       }
 
+      const profileEl = e.target.closest("[data-open-profile]");
+      if (profileEl) {
+        navigateTo("profile", profileEl.dataset.openProfile);
+        return;
+      }
+
+      const namedProfileEl = e.target.closest("[data-open-profile-name]");
+      if (namedProfileEl) {
+        const student = getStudentByDisplayName(namedProfileEl.dataset.openProfileName);
+        if (student) {
+          navigateTo("profile", student.id);
+        } else {
+          showToast("Aquest perfil encara no està disponible.");
+        }
+        return;
+      }
+
       const photoBtn = e.target.closest("[data-open-project-photo]");
       if (photoBtn) {
         const photoId = photoBtn.dataset.openProjectPhoto;
@@ -6405,23 +8799,6 @@ import {
               setTimeout(() => commentEl.classList.remove("reference-highlight"), 2200);
             }
           });
-        }
-        return;
-      }
-
-      const profileEl = e.target.closest("[data-open-profile]");
-      if (profileEl) {
-        navigateTo("profile", profileEl.dataset.openProfile);
-        return;
-      }
-
-      const namedProfileEl = e.target.closest("[data-open-profile-name]");
-      if (namedProfileEl) {
-        const student = getStudentByDisplayName(namedProfileEl.dataset.openProfileName);
-        if (student) {
-          navigateTo("profile", student.id);
-        } else {
-          showToast("Aquest perfil encara no està disponible.");
         }
         return;
       }
@@ -6463,54 +8840,161 @@ import {
     if (!document.hidden) repositionPopover();
   });
 
+  function initializePillTagShine() {
+    const selector = ".pill-tag, .cat-pill-btn, .aspect-pill-btn, .btn-secondary-pill";
+    const glow = document.createElement("div");
+    glow.className = "pill-tag-cursor-glow";
+    glow.setAttribute("aria-hidden", "true");
+    document.body.append(glow);
+
+    const updateShinePosition = (event) => {
+      if (event.pointerType === "touch" || !(event.target instanceof Element)) return;
+      const pill = event.target.closest(selector);
+      if (!pill) {
+        glow.classList.remove("visible");
+        return;
+      }
+
+      const bounds = pill.getBoundingClientRect();
+      const localX = event.clientX - bounds.left;
+      const localY = event.clientY - bounds.top;
+      pill.style.setProperty("--pill-shine-x", `${localX}px`);
+      pill.style.setProperty("--pill-shine-y", `${localY}px`);
+
+      const nearestEdge = [
+        { distance: localX, offsetX: -14, offsetY: 0 },
+        { distance: bounds.width - localX, offsetX: 14, offsetY: 0 },
+        { distance: localY, offsetX: 0, offsetY: -14 },
+        { distance: bounds.height - localY, offsetX: 0, offsetY: 14 }
+      ].reduce((nearest, edge) => (edge.distance < nearest.distance ? edge : nearest));
+      if (nearestEdge.distance > 8) {
+        glow.classList.remove("visible");
+        return;
+      }
+
+      glow.style.left = `${event.clientX + nearestEdge.offsetX}px`;
+      glow.style.top = `${event.clientY + nearestEdge.offsetY}px`;
+      glow.classList.add("visible");
+    };
+
+    document.addEventListener("pointerover", updateShinePosition);
+    document.addEventListener("pointermove", updateShinePosition, { passive: true });
+    document.addEventListener("pointerout", (event) => {
+      const nextTarget = event.relatedTarget;
+      if (
+        event.target instanceof Element &&
+        event.target.closest(selector) &&
+        (!(nextTarget instanceof Element) || !nextTarget.closest(selector))
+      ) {
+        glow.classList.remove("visible");
+      }
+    });
+  }
+
   // =========================================================================
   // 14. PUNT D'ENTRADA PRINCIPAL
   // =========================================================================
   function init() {
     setupAuthFlow();
+    initializePillTagShine();
+    initializeChatProjectPicker();
     initializeSuggestionBox();
     initializeSuggestionPreviewMode();
     bindEvents();
 
     onAuthStateChanged(auth, async (user) => {
       if (user) {
-        state.currentUserId = user.uid;
-        if (!isFeedbackPreview) await seedInitialDataIfNeeded();
-        const userSnap = await getDoc(doc(db, "students", user.uid));
-        const fallbackName = user.displayName || user.email?.split("@")[0] || "Estudiant ERAM";
-        const currentUserProfile = userSnap.exists()
-          ? { ...userSnap.data(), id: user.uid }
-          : {
-            id: user.uid,
-            name: fallbackName,
-            email: user.email || "",
-            role: "student",
-            year: "1r Curs",
-            avatarColor: "#8f7cf6",
-            avatar: makeInitialAvatar(fallbackName, "#8f7cf6"),
-            bio: "Estudiant a l'ERAM.",
-            interests: [],
-            points: 0,
-            projectsCount: 0,
-            commentsCount: 0,
-            usefulCommentsCount: 0,
-            secondedCount: 0
-          };
-        state.currentUserProfile = currentUserProfile;
-        if (!userSnap.exists() && !isFeedbackPreview) {
-          await setDoc(doc(db, "students", user.uid), currentUserProfile);
-        }
+        try {
+          state.currentUserId = user.uid;
+          const pendingSetup = pendingRegistrationSetup;
+          if (pendingSetup && (!pendingSetup.uid || pendingSetup.uid === user.uid)) {
+            const result = await pendingSetup.promise;
+            if (pendingRegistrationSetup === pendingSetup) pendingRegistrationSetup = null;
+            if (result?.uid === user.uid && !result.success) {
+              await signOut(auth);
+              showToast("No s'ha pogut desar el perfil nou. Torna-ho a provar.");
+              return;
+            }
+          }
 
-        startRealtimeSync();
-        syncSuggestionAccess();
-        enterApp();
+          if (isSuggestionManager()) {
+            if (!isFeedbackPreview) await seedInitialDataIfNeeded();
+            const managerProfileSnapshot = await getDoc(doc(db, "students", user.uid));
+            if (!managerProfileSnapshot.exists()) {
+              throw new Error("No s'ha trobat el perfil d'administració.");
+            }
+            state.currentUserProfile = { ...managerProfileSnapshot.data(), id: user.uid };
+            enterApp();
+          } else {
+            const teacherProfileSnapshot = await getDoc(doc(db, "teachers", user.uid));
+            if (teacherProfileSnapshot.exists()) {
+              const teacherProfile = teacherProfileSnapshot.data();
+              if (teacherProfile.role !== "teacher") {
+                throw new Error("El perfil docent no té un rol vàlid.");
+              }
+              state.currentUserProfile = { ...teacherProfile, id: user.uid };
+              enterApp();
+            } else {
+              const userSnapshot = await getDoc(doc(db, "students", user.uid));
+              const fallbackName = user.displayName || user.email?.split("@")[0] || "Estudiant ERAM";
+              if (userSnapshot.exists()) {
+                const profile = userSnapshot.data();
+                const role = profile.role === "alumni" ? "alumni" : "student";
+                state.currentUserProfile = { ...profile, id: user.uid, role };
+                if (profile.role !== role && !isFeedbackPreview) {
+                  await setDoc(doc(db, "students", user.uid), { role }, { merge: true });
+                }
+              } else {
+                state.currentUserProfile = {
+                  id: user.uid,
+                  name: fallbackName,
+                  email: user.email || "",
+                  role: "student",
+                  year: "1r Curs",
+                  avatarColor: "#8f7cf6",
+                  avatar: makeInitialAvatar(fallbackName, "#8f7cf6"),
+                  bio: "Estudiant a l'ERAM.",
+                  interests: [],
+                  points: 0,
+                  projectsCount: 0,
+                  commentsCount: 0,
+                  usefulCommentsCount: 0,
+                  secondedCount: 0
+                };
+                if (!isFeedbackPreview) {
+                  await setDoc(doc(db, "students", user.uid), state.currentUserProfile);
+                }
+              }
+              if (!isFeedbackPreview) await seedInitialDataIfNeeded();
+              enterApp();
+            }
+          }
+        } catch (error) {
+          console.error("No s'ha pogut inicialitzar el portal:", error);
+          await signOut(auth);
+          showToast("No s'ha pogut obrir el portal del teu compte. Torna-ho a provar.");
+        }
       } else {
+        stopStudentRealtimeSync();
+        stopTeacherRealtimeSync();
+        activePortal = null;
         state.currentUserId = null;
         state.currentUserProfile = null;
+        state.teacherProfile = null;
         syncSuggestionAccess();
         document.body.classList.remove("authenticated");
+        document.body.classList.remove("teacher-portal-active");
+        document.body.classList.remove("messages-route-active");
+        document.documentElement.classList.remove("messages-route-active");
         const authPage = document.getElementById("auth-page");
         if (authPage) authPage.classList.remove("hidden");
+        document.getElementById("teacher-portal")?.classList.add("hidden");
+        document.getElementById("admin-portal-view")?.classList.add("hidden");
+        document.getElementById("auth-start-view")?.classList.remove("hidden");
+        ["auth-login-view", "auth-recovery-view", "auth-register-view"].forEach((id) => {
+          document.getElementById(id)?.classList.add("hidden");
+        });
+        document.getElementById("admin-portal-switch")?.classList.add("hidden");
       }
       document.body.classList.remove("auth-loading");
       document.getElementById("auth-loading-overlay")?.classList.add("hidden");

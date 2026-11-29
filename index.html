@@ -7,9 +7,6 @@
   <link rel="icon" type="image/png" href="Logotip ERAM.png" />
   <link rel="shortcut icon" type="image/png" href="Logotip ERAM.png" />
   <link rel="apple-touch-icon" href="Logotip ERAM.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body class="auth-loading">
@@ -25,6 +22,14 @@
       <div class="auth-start-actions">
         <button type="button" id="auth-login-option" class="auth-start-primary">Iniciar sessió</button>
         <button type="button" id="auth-create-option" class="auth-start-secondary">Crear compte</button>
+      </div>
+    </div>
+
+    <div id="admin-portal-view" class="admin-portal-view hidden" aria-label="Portals d'administració">
+      <img src="mussol 2 eram.png" alt="ERAM" class="auth-eram-logo" />
+      <div class="admin-portal-links">
+        <button type="button" id="admin-enter-students" class="admin-portal-link">Portal estudiants</button>
+        <button type="button" id="admin-enter-teachers" class="admin-portal-link">Portal professors</button>
       </div>
     </div>
 
@@ -103,7 +108,7 @@
         <section class="auth-register-step" data-auth-register-step="1">
           <div class="form-section-title">1. Primer, escull el teu perfil</div>
           <fieldset class="auth-role-fieldset">
-            <legend>Alumne ERAM o Alumni ERAM?</legend>
+            <legend>Alumne ERAM, Alumni ERAM o professor/a?</legend>
             <div class="auth-role-options">
               <label class="auth-role-option">
                 <input type="radio" name="auth-role" value="student" checked />
@@ -117,6 +122,13 @@
                 <span>
                   <strong>Alumni ERAM</strong>
                   <small>Exestudiant o antic alumne</small>
+                </span>
+              </label>
+              <label class="auth-role-option">
+                <input type="radio" name="auth-role" value="teacher" />
+                <span>
+                  <strong>Professor/a</strong>
+                  <small>Docent de l'ERAM</small>
                 </span>
               </label>
             </div>
@@ -241,11 +253,17 @@
             <img src="Logotip ERAM.png" alt="ERAM" />
           </button>
           <div class="popover-menu nav-brand-menu hidden" id="platform-dropdown" role="menu">
+            <button type="button" class="popover-item" data-action="open-suggestions" role="menuitem">
+              <strong>Bústia de suggeriments</strong>
+            </button>
+            <button type="button" class="popover-item" data-action="open-settings" role="menuitem">
+              <strong>Configuració</strong>
+            </button>
             <button type="button" class="popover-item" data-action="open-about" role="menuitem">
               <strong>About Us</strong>
             </button>
-            <button type="button" class="popover-item" data-action="open-suggestions" role="menuitem">
-              <strong>Bústia de suggeriments</strong>
+            <button type="button" class="popover-item hidden" id="admin-portal-switch" data-action="admin-portals" role="menuitem">
+              <strong>Portals d'administració</strong>
             </button>
           </div>
         </div>
@@ -615,6 +633,58 @@
     </section>
   </main>
 
+  <section id="teacher-portal" class="teacher-portal hidden" aria-label="Portal de professors">
+    <div id="teacher-portal-legacy" class="hidden">
+      <header class="teacher-portal-header">
+        <a class="teacher-portal-brand" href="#" aria-label="Intreramers, portal de professors">
+          <img src="Logotip ERAM.png" alt="ERAM" />
+          <span><strong>Intreramers</strong><small>Portal de professors</small></span>
+        </a>
+        <div class="teacher-portal-account">
+          <span id="teacher-portal-user-name"></span>
+          <button type="button" id="teacher-return-portals" class="teacher-text-link hidden">Tornar als portals</button>
+          <button type="button" id="teacher-portal-logout" class="teacher-text-link">Tancar sessió</button>
+        </div>
+      </header>
+      <main class="teacher-portal-main">
+        <div class="teacher-portal-intro">
+          <p class="teacher-portal-eyebrow">COMUNITAT DOCENT ERAM</p>
+          <h1>Millorem la docència en equip.</h1>
+          <p>Comparteix materials, projectes i dubtes per rebre retroacció d'altres professors.</p>
+        </div>
+        <div class="teacher-portal-toolbar">
+          <div class="teacher-portal-tabs" role="tablist" aria-label="Contingut docent">
+            <button type="button" class="teacher-portal-tab active" data-teacher-tab="resources" role="tab" aria-selected="true">Briefings i classes</button>
+            <button type="button" class="teacher-portal-tab" data-teacher-tab="corrections" role="tab" aria-selected="false">Revisió de correccions</button>
+          </div>
+          <div class="teacher-portal-actions">
+            <button type="button" class="btn-secondary" id="teacher-create-post">+ Compartir material</button>
+            <button type="button" class="btn-primary" id="teacher-create-correction">Demanar opinió d'una correcció</button>
+          </div>
+        </div>
+        <section id="teacher-resources-section" class="teacher-portal-section" aria-label="Briefings i classes preparades">
+          <div class="teacher-post-grid" id="teacher-posts-feed" aria-live="polite"></div>
+        </section>
+        <section id="teacher-corrections-section" class="teacher-portal-section hidden" aria-label="Peticions de revisió de correccions">
+          <div class="teacher-post-grid" id="teacher-corrections-feed" aria-live="polite"></div>
+        </section>
+      </main>
+    </div>
+    <iframe
+      id="teacher-community-frame"
+      class="teacher-community-frame hidden"
+      data-src="portal-docent-review/dist/index.html"
+      title="Comunitat docent ERAM"
+    ></iframe>
+    <div id="teacher-community-unavailable" class="teacher-community-unavailable hidden" role="alert">
+      <div>
+        <h1>No s'ha pogut carregar la comunitat docent</h1>
+        <p>Compila la nova interfície abans d'obrir-la des del portal.</p>
+        <code>npm run build:teacher-community</code>
+      </div>
+    </div>
+  </section>
+
   <!-- CREATE ACTIONS OVERLAY -->
   <div class="modal-backdrop hidden" id="modal-create" role="dialog" aria-modal="true" aria-labelledby="modal-create-title">
     <div class="create-modal-card">
@@ -648,6 +718,10 @@
 
       <form id="publish-project-form" class="modal-form" novalidate>
         <input type="hidden" id="proj-edit-id" />
+        <div class="form-group hidden" id="proj-version-change-group">
+          <label for="proj-version-change-note">Canvis d'aquesta versió</label>
+          <textarea id="proj-version-change-note" rows="2" maxlength="240" placeholder="Explica breument què ha canviat"></textarea>
+        </div>
 
         <div class="project-wizard-progress" aria-live="polite">
           <span id="proj-wizard-step-label">Pas 1 de 4 · Portada i dades principals</span>
@@ -1068,6 +1142,20 @@
     </div>
   </div>
 
+  <div class="modal-backdrop hidden" id="modal-chat-project-picker" role="dialog" aria-modal="true" aria-labelledby="chat-project-picker-title">
+    <div class="modal-card chat-project-picker-card">
+      <div class="modal-header">
+        <h2 id="chat-project-picker-title">Referenciar una imatge</h2>
+        <button type="button" class="modal-close-btn" data-close-modal="modal-chat-project-picker" aria-label="Tancar">&times;</button>
+      </div>
+      <div class="form-group chat-project-picker-search">
+        <label for="chat-project-search">Cerca usuaris o treballs</label>
+        <input type="search" id="chat-project-search" autocomplete="off" placeholder="Escriu un nom o títol..." />
+      </div>
+      <div id="chat-project-picker-results" class="chat-project-picker-results" aria-live="polite"></div>
+    </div>
+  </div>
+
   <!-- MODAL: EDIT PROFILE -->
   <div class="modal-backdrop hidden" id="modal-edit-profile" role="dialog" aria-modal="true" aria-labelledby="modal-edit-profile-title">
     <div class="modal-card modal-large">
@@ -1142,6 +1230,16 @@
     </div>
   </div>
 
+  <div class="modal-backdrop hidden" id="modal-profile-details" role="dialog" aria-modal="true" aria-labelledby="profile-details-title">
+    <div class="modal-card modal-profile-details-card">
+      <div class="modal-header">
+        <h2 id="profile-details-title">Detalls del perfil</h2>
+        <button type="button" class="modal-close-btn" data-close-modal="modal-profile-details" aria-label="Tancar">&times;</button>
+      </div>
+      <div id="profile-details-content" class="profile-details-content"></div>
+    </div>
+  </div>
+
   <div class="modal-backdrop hidden" id="modal-subject" role="dialog" aria-modal="true" aria-labelledby="modal-subject-title">
     <div class="modal-card">
       <div class="modal-header">
@@ -1152,8 +1250,119 @@
     </div>
   </div>
 
+  <div class="modal-backdrop hidden" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-card modal-settings-card">
+      <div class="modal-header">
+        <h2 id="settings-title">Configuració</h2>
+        <button type="button" class="modal-close-btn" data-close-modal="modal-settings" aria-label="Tancar">&times;</button>
+      </div>
+
+      <section class="settings-section" aria-labelledby="settings-notifications-title">
+        <h3 id="settings-notifications-title">Notificacions</h3>
+        <p class="settings-section-description">Tria quines notificacions vols rebre a la plataforma.</p>
+        <div class="settings-notification-options">
+          <label class="settings-notification-option">
+            <input type="checkbox" data-notification-preference="messages" />
+            <span><strong>Missatges privats</strong><small>Quan algú t'escriu al xat.</small></span>
+          </label>
+          <label class="settings-notification-option">
+            <input type="checkbox" data-notification-preference="projects" />
+            <span><strong>Projectes i feedback</strong><small>Comentaris i valoracions als teus projectes.</small></span>
+          </label>
+          <label class="settings-notification-option">
+            <input type="checkbox" data-notification-preference="positions" />
+            <span><strong>Posicions i candidatures</strong><small>Actualitzacions sobre ofertes i candidatures.</small></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="settings-section" aria-labelledby="settings-tutorials-title">
+        <h3 id="settings-tutorials-title">Tutorials</h3>
+        <p class="settings-section-description">Guies ràpides per començar a fer servir la plataforma.</p>
+        <div class="settings-tutorial-list">
+          <details>
+            <summary>Descobrir projectes</summary>
+            <p>Explora les categories, utilitza els filtres o la cerca superior i obre un projecte per veure'n els detalls i el feedback.</p>
+          </details>
+          <details>
+            <summary>Publicar un projecte</summary>
+            <p>Obre «Create» i tria «Penjar un nou projecte». Completa les dades, afegeix una portada i avança pels passos fins a publicar-lo.</p>
+          </details>
+          <details>
+            <summary>Contactar amb altres estudiants</summary>
+            <p>Entra a «Missatges», cerca una persona i selecciona-la per iniciar una conversa privada. Des del menú de tres punts pots arxivar, silenciar o eliminar aquell xat de la teva llista.</p>
+          </details>
+          <details>
+            <summary>Compartir feedback</summary>
+            <p>Obre un projecte per deixar-hi un comentari constructiu. També pots enviar una proposta de millora des de la bústia de suggeriments.</p>
+          </details>
+          <details>
+            <summary>Editar el perfil i el portafoli</summary>
+            <p>Des del menú de perfil, obre «El meu perfil i portafoli» per actualitzar les teves dades i gestionar els projectes que hi mostres.</p>
+          </details>
+        </div>
+      </section>
+
+      <section class="settings-section" aria-labelledby="settings-removed-projects-title">
+        <h3 id="settings-removed-projects-title">Publicacions eliminades</h3>
+        <p class="settings-section-description">Consulta les publicacions retirades en què ets autor/a o participant i, si cal, presenta una reclamació.</p>
+        <div id="settings-removed-projects-list" class="settings-removed-project-list"></div>
+      </section>
+
+      <section class="settings-section hidden" id="settings-deletion-claims-section" aria-labelledby="settings-deletion-claims-title">
+        <h3 id="settings-deletion-claims-title">Reclamacions rebudes</h3>
+        <p class="settings-section-description">Reclamacions pendents de revisió per part de l'administració.</p>
+        <div id="settings-deletion-claims-list" class="settings-removed-project-list"></div>
+      </section>
+
+      <section class="settings-section settings-danger-zone" aria-labelledby="settings-delete-title">
+        <h3 id="settings-delete-title">Eliminar el compte</h3>
+        <p class="settings-section-description">S'eliminaran el teu perfil, els projectes i les ofertes que has publicat, els teus comentaris i els missatges que has enviat. Als xats compartits es conservaran els missatges de l'altra persona.</p>
+        <button type="button" class="btn-danger" id="settings-delete-start">Eliminar el meu compte</button>
+        <div class="settings-delete-confirm hidden" id="settings-delete-confirm">
+          <form id="delete-account-form" class="modal-form">
+            <p>Per confirmar-ho, introdueix la contrasenya del compte i escriu <strong>ELIMINAR</strong>. Aquesta acció no es pot desfer.</p>
+            <div class="form-group">
+              <label for="delete-account-password">Contrasenya actual *</label>
+              <input type="password" id="delete-account-password" required autocomplete="current-password" />
+            </div>
+            <div class="form-group">
+              <label for="delete-account-confirmation">Escriu ELIMINAR *</label>
+              <input type="text" id="delete-account-confirmation" required autocomplete="off" />
+            </div>
+            <div class="form-error hidden" id="delete-account-error" role="alert"></div>
+            <div class="modal-actions settings-delete-actions">
+              <button type="button" class="btn-secondary" id="settings-delete-cancel">Cancel·lar</button>
+              <button type="submit" class="btn-danger" id="settings-delete-submit" disabled>Eliminar definitivament</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-project-deletion" role="dialog" aria-modal="true" aria-labelledby="project-deletion-title">
+    <form id="project-deletion-form" class="modal-card modal-form modal-project-deletion-card">
+      <div class="modal-header">
+        <h2 id="project-deletion-title">Eliminar publicació</h2>
+        <button type="button" class="modal-close-btn" data-close-modal="modal-project-deletion" aria-label="Tancar">&times;</button>
+      </div>
+      <p class="settings-section-description">La publicació quedarà fora de les llistes públiques, però es conservarà perquè les persones afectades puguin consultar-la i reclamar. Indica el motiu de la retirada.</p>
+      <p class="project-deletion-target" id="project-deletion-target"></p>
+      <div class="form-group">
+        <label for="project-deletion-reason">Motiu de l'eliminació *</label>
+        <textarea id="project-deletion-reason" name="reason" rows="4" minlength="10" maxlength="1000" required placeholder="Descriu el motiu (mínim 10 caràcters)."></textarea>
+      </div>
+      <div class="form-error hidden" id="project-deletion-error" role="alert"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" data-close-modal="modal-project-deletion">Cancel·lar</button>
+        <button type="submit" class="btn-danger" id="project-deletion-submit">Eliminar publicació</button>
+      </div>
+    </form>
+  </div>
+
   <div class="modal-backdrop hidden" id="modal-suggestions" role="dialog" aria-modal="true" aria-labelledby="modal-suggestions-title">
-    <div class="modal-card modal-suggestions-card">
+    <div class="modal-card modal-wizard-wide modal-suggestions-card">
       <div class="modal-header">
         <h2 id="modal-suggestions-title">Bústia de suggeriments</h2>
         <button type="button" class="modal-close-btn" data-close-modal="modal-suggestions" aria-label="Tancar">&times;</button>
@@ -1166,15 +1375,22 @@
         <section id="suggestion-reference" class="suggestion-reference" aria-label="Pàgina de referència">
           <div class="suggestion-replica">
             <iframe id="suggestion-preview-frame" title="Rèplica navegable d'Intreramers"></iframe>
+            <div class="suggestion-preview-loading" id="suggestion-preview-loading" role="status">Carregant la pantalla…</div>
           </div>
           <div class="suggestion-preview-controls">
+            <div class="suggestion-preview-zoom-controls" role="group" aria-label="Zoom de la previsualització">
+              <button type="button" id="suggestion-preview-zoom-out" aria-label="Allunyar" title="Allunyar">−</button>
+              <output id="suggestion-preview-zoom-level" aria-live="off">100%</output>
+              <button type="button" id="suggestion-preview-zoom-in" aria-label="Apropar" title="Apropar">+</button>
+              <button type="button" id="suggestion-preview-zoom-reset" title="Ajustar a la finestra">Ajustar</button>
+            </div>
             <label id="suggestion-original-ratio-option" class="checkbox-inline suggestion-original-ratio" hidden>
               <input type="checkbox" id="suggestion-original-ratio" />
               <span>Veure amb la proporció original de la web</span>
             </label>
             <label id="suggestion-full-page-option" class="checkbox-inline suggestion-full-page" hidden>
               <input type="checkbox" id="suggestion-full-page" />
-              <span>Veure tota la pàgina</span>
+              <span id="suggestion-full-page-label">Veure tota la pàgina</span>
             </label>
             <div class="suggestion-preview-info">
               <button type="button" class="suggestion-info-button" aria-label="Informació sobre la pàgina de referència" aria-describedby="suggestion-preview-info-tooltip">i</button>
@@ -1201,6 +1417,123 @@
         <button type="button" class="modal-close-btn" data-close-modal="modal-suggestion-detail" aria-label="Tancar">&times;</button>
       </div>
       <div id="suggestion-detail-content" class="suggestion-detail-content"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-teacher-post" role="dialog" aria-modal="true" aria-labelledby="teacher-post-modal-title">
+    <div class="modal-card modal-large teacher-form-card">
+      <div class="modal-header">
+        <h2 id="teacher-post-modal-title">Compartir material docent</h2>
+        <button type="button" class="modal-close-btn" data-close-modal="modal-teacher-post" aria-label="Tancar">&times;</button>
+      </div>
+      <form id="teacher-post-form" class="modal-form">
+        <div class="form-group">
+          <label for="teacher-post-kind">Tipus de material *</label>
+          <select id="teacher-post-kind" required>
+            <option value="briefing">Briefing de projecte</option>
+            <option value="class">Classe preparada</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="teacher-post-title">Títol *</label>
+          <input type="text" id="teacher-post-title" maxlength="140" required placeholder="Ex. Briefing de narrativa audiovisual" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="teacher-post-subject">Assignatura o àmbit</label>
+            <input type="text" id="teacher-post-subject" maxlength="100" placeholder="Ex. Projecte audiovisual" />
+          </div>
+          <div class="form-group">
+            <label for="teacher-post-course">Curs o nivell</label>
+            <input type="text" id="teacher-post-course" maxlength="80" placeholder="Ex. 2n curs" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="teacher-post-summary">Resum *</label>
+          <textarea id="teacher-post-summary" rows="2" maxlength="360" required placeholder="Quin és el propòsit d'aquest material?"></textarea>
+        </div>
+        <div class="form-group">
+          <label for="teacher-post-content">Briefing o preparació de la classe *</label>
+          <textarea id="teacher-post-content" rows="6" maxlength="8000" required placeholder="Comparteix els objectius, la seqüència d'activitats, els recursos i qualsevol context útil..."></textarea>
+        </div>
+        <div class="form-group">
+          <label for="teacher-post-question">En què t'agradaria rebre retroacció?</label>
+          <textarea id="teacher-post-question" rows="2" maxlength="600" placeholder="Ex. El repte és prou clar per als estudiants?"></textarea>
+        </div>
+        <div class="form-error hidden" id="teacher-post-error" role="alert"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close-modal="modal-teacher-post">Cancel·lar</button>
+          <button type="submit" class="btn-primary" id="teacher-post-submit">Publicar al portal docent</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-teacher-correction" role="dialog" aria-modal="true" aria-labelledby="teacher-correction-modal-title">
+    <div class="modal-card modal-large teacher-form-card">
+      <div class="modal-header">
+        <h2 id="teacher-correction-modal-title">Demanar opinió d'una correcció</h2>
+        <button type="button" class="modal-close-btn" data-close-modal="modal-teacher-correction" aria-label="Tancar">&times;</button>
+      </div>
+      <form id="teacher-correction-form" class="modal-form">
+        <div class="form-group">
+          <label for="teacher-correction-project">Projecte o activitat *</label>
+          <input type="text" id="teacher-correction-project" maxlength="140" required placeholder="Títol o descripció breu del projecte" />
+        </div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="teacher-correction-subject">Assignatura o àmbit</label>
+            <input type="text" id="teacher-correction-subject" maxlength="100" />
+          </div>
+          <div class="form-group">
+            <label for="teacher-correction-course">Curs o nivell</label>
+            <input type="text" id="teacher-correction-course" maxlength="80" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="teacher-correction-brief">Briefing o encàrrec *</label>
+          <textarea id="teacher-correction-brief" rows="3" maxlength="3000" required placeholder="Què s'havia demanat a l'alumnat? Evita incloure dades personals."></textarea>
+        </div>
+        <div class="form-group">
+          <label for="teacher-correction-criteria">Criteris de correcció *</label>
+          <textarea id="teacher-correction-criteria" rows="3" maxlength="3000" required placeholder="Quins criteris i indicadors has utilitzat?"></textarea>
+        </div>
+        <div class="form-group">
+          <label for="teacher-correction-approach">Com has plantejat la correcció? *</label>
+          <textarea id="teacher-correction-approach" rows="4" maxlength="5000" required placeholder="Descriu el teu enfocament, els dubtes o els casos difícils. No hi incloguis noms ni dades identificatives d'estudiants."></textarea>
+        </div>
+        <div class="form-group">
+          <label for="teacher-correction-question">Quina opinió necessites? *</label>
+          <textarea id="teacher-correction-question" rows="2" maxlength="800" required placeholder="Què voldries contrastar amb altres professors?"></textarea>
+        </div>
+        <div class="form-error hidden" id="teacher-correction-error" role="alert"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close-modal="modal-teacher-correction">Cancel·lar</button>
+          <button type="submit" class="btn-primary" id="teacher-correction-submit">Publicar petició</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-teacher-detail" role="dialog" aria-modal="true" aria-labelledby="teacher-detail-title">
+    <div class="modal-card modal-large teacher-detail-card">
+      <div class="modal-header">
+        <h2 id="teacher-detail-title">Detall docent</h2>
+        <button type="button" class="modal-close-btn" data-close-modal="modal-teacher-detail" aria-label="Tancar">&times;</button>
+      </div>
+      <div id="teacher-detail-content" class="teacher-detail-content"></div>
+      <section class="teacher-feedback-thread" aria-labelledby="teacher-feedback-title">
+        <h3 id="teacher-feedback-title">Retroacció entre professors</h3>
+        <div id="teacher-feedback-list" class="teacher-feedback-list"></div>
+        <form id="teacher-feedback-form" class="modal-form">
+          <label for="teacher-feedback-message">Afegeix la teva retroacció</label>
+          <textarea id="teacher-feedback-message" rows="3" maxlength="2000" required placeholder="Comparteix una observació concreta i constructiva..."></textarea>
+          <div class="form-error hidden" id="teacher-feedback-error" role="alert"></div>
+          <div class="modal-actions">
+            <button type="submit" class="btn-primary" id="teacher-feedback-submit">Enviar retroacció</button>
+          </div>
+        </form>
+      </section>
     </div>
   </div>
 

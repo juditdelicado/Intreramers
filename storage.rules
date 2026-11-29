@@ -1,0 +1,58 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn() && request.auth.uid in [
+        "hlluZulYb9floOaHfJnJwJtFRd73",
+        "wga43nUbJAaaaXTTFNnj2HxstZ42",
+        "IkHVuvsGIMbSBcQlOSa1ZOLFv1G3",
+        "6nneJjGahNTvjbNAPjSOIO6By7z1"
+      ];
+    }
+
+    function isStudentPortalUser() {
+      let teacherPath = /databases/(default)/documents/teachers/$(request.auth.uid);
+      return isAdmin()
+        || (
+          signedIn()
+          && !firestore.exists(teacherPath)
+        );
+    }
+
+    function canAccessConversation(conversationId) {
+      let conversationPath = /databases/(default)/documents/conversations/$(conversationId);
+      return signedIn()
+        && firestore.exists(conversationPath)
+        && (
+          isAdmin()
+          || request.auth.uid in firestore.get(conversationPath).data.get("participantIds", [])
+        );
+    }
+
+    function isChatAttachmentObject(objectName) {
+      return objectName.matches(
+        "projects/_/buckets/[^/]+/objects/chat-attachments(/.*)?"
+      );
+    }
+
+    match /chat-attachments/{conversationId}/{userId}/{attachmentId} {
+      allow read: if isStudentPortalUser() && canAccessConversation(conversationId);
+      allow create: if isStudentPortalUser()
+        && request.auth.uid == userId
+        && canAccessConversation(conversationId)
+        && request.resource.size <= 20 * 1024 * 1024;
+      allow update: if false;
+      allow delete: if isStudentPortalUser() && canAccessConversation(conversationId);
+    }
+
+    match /{allPaths=**} {
+      allow read: if isStudentPortalUser() && !isChatAttachmentObject(resource.name);
+      allow create, update: if isStudentPortalUser() && !isChatAttachmentObject(request.resource.name);
+      allow delete: if isStudentPortalUser() && !isChatAttachmentObject(resource.name);
+    }
+  }
+}
